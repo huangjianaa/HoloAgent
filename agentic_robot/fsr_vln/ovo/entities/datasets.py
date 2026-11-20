@@ -1595,7 +1595,7 @@ def get_dataset(dataset_name: str):
         return ScanNetPP
     elif dataset_name == "tum":
         return TUM
-    elif dataset_name == "g1" or dataset_name == "go2":
+    elif dataset_name == "g1" or dataset_name == "go2" or dataset_name == "flyfield":
         return G1
     elif dataset_name == "pocket":
         return Pocket

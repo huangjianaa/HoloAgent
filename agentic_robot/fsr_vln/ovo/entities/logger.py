@@ -4,8 +4,10 @@ import numpy as np
 import psutil
 import pprint
 import torch
-import wandb
 import os
+
+if os.getenv('DISABLE_WANDB') != 'true':
+    import wandb
 import subprocess
 
 

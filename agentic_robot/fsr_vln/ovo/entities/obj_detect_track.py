@@ -302,7 +302,7 @@ class ObjDetectTrack:
         frustum_points_3d = points_3d[frustum_mask]
 
         if self.config.get("depth_filter", False):
-            if self.dataset_name == "g1" or self.dataset_name == "pocket":
+            if self.dataset_name in {"g1", "pocket", "flyfield"}:
                 depth = geometry_utils.depth_filter_lidar(depth)
             else:
                 depth = geometry_utils.depth_filter(

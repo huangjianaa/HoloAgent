@@ -58,8 +58,9 @@ def _expand_env(value: str, extras: dict | None = None) -> str:
 def _load_config(path: str, robot_id: int, control_url: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         raw = f.read()
-    extras = {"ROBOT_ID": str(robot_id), "control_url": control_url,
-              "CONTROL_URL": control_url}
+    extras = {"ROBOT_ID": str(robot_id), "robot_id": str(robot_id),
+              "control_url": control_url, "CONTROL_URL": control_url,
+              "msg.data": "${msg.data}"}
     expanded = _expand_env(raw, extras)
     return yaml.safe_load(expanded) or {}
 
@@ -195,7 +196,7 @@ def build_fastapi_app(ros_node: RobotBridgeNode, config: dict) -> FastAPI:
 
         # Closure to capture loop variables
         def _make_handler(r_type, r_name, m_type, b_spec):
-            async def _handler(request: Request, **path_kwargs):
+            async def _handler(request: Request):
                 try:
                     json_body = {}
                     try:
@@ -205,7 +206,7 @@ def build_fastapi_app(ros_node: RobotBridgeNode, config: dict) -> FastAPI:
 
                     if r_type == "topic":
                         msg = _build_msg(
-                            m_type, b_spec, path_kwargs, json_body)
+                            m_type, b_spec, request.path_params, json_body)
                         ok = ros_node.publish_to_topic(r_name, msg)
                         if not ok:
                             raise HTTPException(

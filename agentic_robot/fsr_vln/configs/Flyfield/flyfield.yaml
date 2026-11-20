@@ -1,0 +1,11 @@
+dataset_name: "flyfield"
+scenes: ["flyfield_virtual"]
+cam:
+  H: 480
+  W: 640
+  fx: 554.2562614220869
+  fy: 554.2562614220869
+  cx: 319.5
+  cy: 239.5
+  depth_scale: 1000.0
+  depth_th: 18.0

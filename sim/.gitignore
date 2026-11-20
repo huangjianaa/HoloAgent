@@ -1,0 +1,6 @@
+runtime/
+__pycache__/
+tests/__pycache__/
+
+# 185 MB 的 3DGS 扫描超过 GitHub 单文件限制，请按 README 自行放置。
+flyfield-scanner.ply

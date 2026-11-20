@@ -189,7 +189,7 @@ class Graph:
                 self.dataset = HM3DSemDataset(dataset_cfg)
             elif self.cfg.main.dataset == "scannet":
                 self.dataset = ScannetDataset(dataset_cfg)
-            elif self.cfg.main.dataset == "horizon" or self.cfg.main.dataset == "g1":
+            elif self.cfg.main.dataset in {"horizon", "g1", "flyfield"}:
                 self.dataset = HorizonDataset(dataset_cfg)
             elif self.cfg.main.dataset == "pocket":
                 # use replica dataset for pocket since they have similar data
@@ -266,7 +266,7 @@ class Graph:
                 self.dataset = HM3DSemDataset(dataset_cfg)
             elif self.cfg.main.dataset == "scannet":
                 self.dataset = ScannetDataset(dataset_cfg)
-            elif self.cfg.main.dataset == "horizon" or self.cfg.main.dataset == "g1" or self.cfg.main.dataset == "pocket":
+            elif self.cfg.main.dataset in {"horizon", "g1", "pocket", "flyfield"}:
                 self.dataset = HorizonDataset(dataset_cfg)
             elif self.cfg.main.dataset == "iphone":
                 self.dataset = IPhoneDataset(dataset_cfg)
@@ -1956,7 +1956,8 @@ class Graph:
                 upperbound = self.floors[floor_id + 1].floor_zero_level
             # import pdb; pdb.set_trace()
             floor_poses_list = nav_graph.get_floor_poses(
-                floor, poses_list, upperbound)
+                floor, poses_list, upperbound,
+                camera_height=self.cfg.pipeline.get("camera_height", 0.8))
             # import pdb; pdb.set_trace()
             sparse_stairs_voronoi = nav_graph.get_stairs_graph_with_poses_v2(
                 floor, floor_id, poses_list, nav_dir
@@ -2452,13 +2453,8 @@ class Graph:
         query_time_consumer["room_query"] = room_query
         query_time_consumer["object_query"] = object_query
         query_time_consumer["negative_prompt"] = negative_prompt
-        is_dectect_room = "unknown" not in room_query.lower()
-        if room_query is None or room_query == "":
-            is_dectect_room = False
-
-        is_dectect_obj = "unknown" not in object_query.lower()
-        if object_query is None or object_query == "":
-            is_dectect_obj = False
+        is_dectect_room = bool(room_query) and "unknown" not in room_query.lower()
+        is_dectect_obj = bool(object_query) and "unknown" not in object_query.lower()
 
         print(
             "is_dectect_room: ",
@@ -2968,6 +2964,7 @@ class Graph:
                     room_ids_list.append(i)
                     break
 
+        objects_list: List[Object] = list(self.objects)
         if len(room_ids) != 0:
             objects_list = []
             room_ids_list = []
@@ -3284,6 +3281,7 @@ class Graph:
 
         # import pdb; pdb.set_trace()
 
+        objects_list: List[Object] = list(self.objects)
         if len(room_ids) != 0:
             objects_list = []
             room_ids_list = []
@@ -3374,13 +3372,8 @@ class Graph:
             floor_query) if floor_query is not None else -1
         print(f"floor id: {floor_id}")
 
-        is_dectect_room = "unknown" not in room_query.lower()
-        if room_query is None or room_query == "":
-            is_dectect_room = False
-
-        is_dectect_obj = "unknown" not in object_query.lower()
-        if object_query is None or object_query == "":
-            is_dectect_obj = False
+        is_dectect_room = bool(room_query) and "unknown" not in room_query.lower()
+        is_dectect_obj = bool(object_query) and "unknown" not in object_query.lower()
 
         print(
             "is_dectect_room: ",
@@ -3523,13 +3516,8 @@ class Graph:
             floor_query) if floor_query is not None else -1
         print(f"floor id: {floor_id}")
 
-        is_dectect_room = "unknown" not in room_query.lower()
-        if room_query is None or room_query == "":
-            is_dectect_room = False
-
-        is_dectect_obj = "unknown" not in object_query.lower()
-        if object_query is None or object_query == "":
-            is_dectect_obj = False
+        is_dectect_room = bool(room_query) and "unknown" not in room_query.lower()
+        is_dectect_obj = bool(object_query) and "unknown" not in object_query.lower()
 
         print(
             "is_dectect_room: ",

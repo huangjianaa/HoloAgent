@@ -133,7 +133,9 @@ def build_hmsg_from_ovo_output(
     if not ckpt_path.exists():
         raise FileNotFoundError(f"OVO checkpoint not found: {ckpt_path}")
 
-    ckpt = torch.load(ckpt_path, map_location="cpu")
+    # OVO checkpoints contain NumPy arrays and are produced by the trusted local
+    # mapping stage; newer PyTorch versions default to weights_only=True.
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     map_params = ckpt.get("map_params", ckpt.get("gaussian_params", None))
     if map_params is None:
         raise ValueError(
@@ -189,6 +191,13 @@ def build_hmsg_from_ovo_output(
     cfg.main.dataset_path = str(scene_input_path)
     cfg.main.save_path = str(scene_output_path)
     cfg.main.skip_sam_init = True
+    input_to_hmsg = cfg.main.get("input_to_hmsg_transform")
+    if input_to_hmsg is not None:
+        transform = np.asarray(input_to_hmsg, dtype=np.float64)
+        if transform.shape != (4, 4) or not np.isfinite(transform).all():
+            raise ValueError("input_to_hmsg_transform must be a finite 4x4 matrix")
+        homogeneous = np.column_stack((xyz, np.ones(len(xyz), dtype=np.float32)))
+        xyz = (transform @ homogeneous.T).T[:, :3].astype(np.float32)
     if not hasattr(cfg.main, "depth_cut"):
         cfg.main.depth_cut = 10
 

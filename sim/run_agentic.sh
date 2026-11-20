@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DOCKER_MODE=()
+case "${1:-}" in
+  '') ;;
+  --detach) DOCKER_MODE=(--detach) ;;
+  *) printf 'Usage: %s [--detach]\n' "$0" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then
+  printf 'Usage: %s [--detach]\n' "$0" >&2
+  exit 2
+fi
+
+IMAGE="${IMAGE:-holoagent-sim:latest}"
+SIM_TIMEOUT="${SIM_TIMEOUT:-0}"
+DEMO_NAVIGATION="${DEMO_NAVIGATION:-0}"
+DEMO_EXIT_AFTER_NAV="${DEMO_EXIT_AFTER_NAV:-0}"
+AGENT_INSTRUCTION="${AGENT_INSTRUCTION:-}"
+SIM_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd -- "${SIM_DIR}/.." && pwd)"
+# Host-side data directory (models, datasets). Defaults to "<repo>-data" as a
+# sibling of the checkout, so no machine-specific path is required.
+DATA_ROOT="${HOLOAGENT_DATA_ROOT:-${PROJECT_DIR}-data}"
+# Repository root as installed inside the prepared holoagent-sim image.
+HOLOAGENT_ROOT="${HOLOAGENT_ROOT:-/home/hj/hj/HoloAgent}"
+AGENTIC_PYTHON="${AGENTIC_PYTHON:-$(dirname -- "${HOLOAGENT_ROOT}")/HoloAgent-venv/bin/python}"
+DATA_MOUNTS=()
+if [[ -d "${DATA_ROOT}" ]]; then
+  DATA_MOUNTS=(--mount "type=bind,src=${DATA_ROOT},dst=${DATA_ROOT},readonly")
+fi
+mkdir -p "${SIM_DIR}/runtime/${ROS_DOMAIN_ID:-42}"
+
+exec docker run --rm --init \
+  "${DOCKER_MODE[@]}" \
+  --name "holoagent-sim-${ROS_DOMAIN_ID:-42}" \
+  --gpus all \
+  --network host \
+  --ipc host \
+  --user 1000:1000 \
+  --mount "type=bind,src=${SIM_DIR},dst=/opt/holoagent,readonly" \
+  --mount "type=bind,src=${SIM_DIR}/runtime/${ROS_DOMAIN_ID:-42},dst=/var/lib/holoagent" \
+  "${DATA_MOUNTS[@]}" \
+  -e HOME=/tmp/holoagent-home \
+  -e HOLOAGENT_ROOT="${HOLOAGENT_ROOT}" \
+  -e AGENTIC_PYTHON="${AGENTIC_PYTHON}" \
+  -e AGENTIC_RUNTIME_DIR=/var/lib/holoagent \
+  -e SIM_TIMEOUT="${SIM_TIMEOUT}" \
+  -e DEMO_NAVIGATION="${DEMO_NAVIGATION}" \
+  -e DEMO_EXIT_AFTER_NAV="${DEMO_EXIT_AFTER_NAV}" \
+  -e AGENT_INSTRUCTION="${AGENT_INSTRUCTION}" \
+  -e ROS_DOMAIN_ID \
+  -e GAZEBO_MASTER_URI \
+  -e ROBOT_BRIDGE_PORT \
+  -e CONTROL_CENTER_PORT \
+  -e GPT_PROVIDER \
+  -e OPENAI_API_KEY \
+  -e OPENAI_BASE_URL \
+  -e OPENAI_MODEL \
+  -e AZURE_OPENAI_API_KEY \
+  -e AZURE_OPENAI_ENDPOINT \
+  -e AZURE_OPENAI_API_VERSION \
+  -e AZURE_OPENAI_DEPLOYMENT \
+  -e CLIP_RETRIEVER_URL \
+  -e CLIP_MODEL \
+  -e CLIP_PRETRAINED \
+  -e CLIP_MODEL_ID \
+  -e CLIP_FAST_MATCH_MIN_SCORE \
+  -e CLIP_INSTANCE_MIN_SCORE \
+  -e ACTIVE_EXPLORATION_MAX_GOALS \
+  -e FSR_HMSG_PATH \
+  -e HOLOAGENT_DATA_ROOT="${DATA_ROOT}" \
+  -e NAV_RECOVERY_DISABLED \
+  "${IMAGE}" /opt/holoagent/agentic_simulation.sh

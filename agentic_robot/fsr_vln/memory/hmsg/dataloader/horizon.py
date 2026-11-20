@@ -83,24 +83,21 @@ class HorizonDataset(RGBDDataset):
         # re-range ts_list for abs ts
         # self.ts_list = [str(int(ts)) for ts in range(len(ts_list))]
         # self.ts_list = self.ts_list[self.start_index : self.end_index]
-        if int(ts_list[0]) != ts_list[0]:
-            self.image_paths = [
-                os.path.join(self.root_dir, "images", f"{ts}.png")
-                for ts in self.ts_list
-            ]
-            self.depth_paths = [
-                os.path.join(self.root_dir, "depth", f"{ts}.png")
-                for ts in self.ts_list
-            ]
-        else:
-            self.image_paths = [
-                os.path.join(self.root_dir, "images", f"{int(ts):05d}.png")
-                for ts in self.ts_list
-            ]
-            self.depth_paths = [
-                os.path.join(self.root_dir, "depth", f"{int(ts):05d}.png")
-                for ts in self.ts_list
-            ]
+        image_dir = "images" if os.path.isdir(os.path.join(self.root_dir, "images")) else "color"
+        self.image_paths = []
+        self.depth_paths = []
+        for ts in self.ts_list:
+            filename = str(ts)
+            color_path = os.path.join(self.root_dir, image_dir, f"{filename}.png")
+            depth_path = os.path.join(self.root_dir, "depth", f"{filename}.png")
+            if not os.path.exists(color_path):
+                color_path = os.path.join(
+                    self.root_dir, image_dir, f"{int(float(ts)):05d}.png")
+            if not os.path.exists(depth_path):
+                depth_path = os.path.join(
+                    self.root_dir, "depth", f"{int(float(ts)):05d}.png")
+            self.image_paths.append(color_path)
+            self.depth_paths.append(depth_path)
         # pose_data_list=[]
         # pose_data_list = os.listdir(self.root_dir + "/pose")
         # self.pose_data_list = [self.root_dir + "/pose/" + x for x in pose_data_list]

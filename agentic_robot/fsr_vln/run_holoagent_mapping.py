@@ -2,14 +2,16 @@ from typing import Dict
 from datetime import datetime
 from pathlib import Path
 import argparse
-import wandb
+import os
+
+if os.getenv('DISABLE_WANDB') != 'true':
+    import wandb
 import torch
 import numpy as np
 import time
 import yaml
 import uuid
 import gc
-import os
 import shutil
 
 from ovo.utils import io_utils, gen_utils, eval_utils
