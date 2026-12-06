@@ -96,6 +96,17 @@ PIDS+=("$SIM_NAV_ADAPTER_PID")
 PYTHONUNBUFFERED=1 python3 /opt/holoagent/ply_camera.py &
 PIDS+=("$!")
 
+# Fast visual retrieval runs on the GPU inside this container, so the project
+# needs neither a second holoagent image nor a sidecar CLIP container.
+if [[ "${CLIP_IN_CONTAINER:-0}" == "1" && -x "${AGENTIC_PYTHON:-}" \
+      && -d "${HF_HOME:-/opt/holoagent-clip/huggingface}" ]]; then
+  PYTHONUNBUFFERED=1 "${AGENTIC_PYTHON}" /opt/holoagent/clip_retriever.py \
+    --host 127.0.0.1 --port "${CLIP_PORT:-$((18000 + ROS_DOMAIN_ID))}" \
+    --device "${CLIP_DEVICE:-cuda:0}" \
+    >>/var/lib/holoagent/clip-retriever.log 2>&1 &
+  PIDS+=("$!")
+fi
+
 BRIDGE_CONFIG="${HOME}/bridge_config.yaml"
 HOLOAGENT_ROOT="${HOLOAGENT_ROOT:-/home/hj/hj/HoloAgent}"
 BRIDGE_SOURCE="${HOLOAGENT_ROOT}/agentic_robot/services/src/robot_bridge/config/bridge_config.yaml"

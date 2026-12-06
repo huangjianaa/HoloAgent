@@ -28,6 +28,14 @@ if [[ -d "${DATA_ROOT}" ]]; then
   DATA_MOUNTS=(--mount "type=bind,src=${DATA_ROOT},dst=${DATA_ROOT},readonly")
 fi
 mkdir -p "${SIM_DIR}/runtime/${ROS_DOMAIN_ID:-42}"
+# CLIP runs inside the simulation container on the GPU so the project needs a
+# single Docker image. Weights and tokenizer stay in a shared host cache.
+CLIP_CACHE="${SIM_DIR}/runtime/clip"
+mkdir -p "${CLIP_CACHE}"
+CLIP_PORT="${CLIP_PORT:-$((18000 + ${ROS_DOMAIN_ID:-42}))}"
+CLIP_DEVICE="${CLIP_DEVICE:-cuda:0}"
+CLIP_IN_CONTAINER="${CLIP_IN_CONTAINER:-1}"
+export CLIP_PORT CLIP_DEVICE CLIP_IN_CONTAINER
 
 SIM_RENDER_BACKEND="${SIM_RENDER_BACKEND:-cpu}"
 if [[ "$SIM_RENDER_BACKEND" == gsplat ]]; then
@@ -47,6 +55,7 @@ RUN=(docker run --rm --init \
   --user 1000:1000 \
   --mount "type=bind,src=${SIM_DIR},dst=/opt/holoagent,readonly" \
   --mount "type=bind,src=${SIM_DIR}/runtime/${ROS_DOMAIN_ID:-42},dst=/var/lib/holoagent" \
+  --mount "type=bind,src=${CLIP_CACHE},dst=/opt/holoagent-clip" \
   "${DATA_MOUNTS[@]}" \
   -e HOME=/tmp/holoagent-home \
   -e HOLOAGENT_ROOT="${HOLOAGENT_ROOT}" \
@@ -77,6 +86,13 @@ RUN=(docker run --rm --init \
   -e CLIP_MODEL_ID \
   -e CLIP_FAST_MATCH_MIN_SCORE \
   -e CLIP_INSTANCE_MIN_SCORE \
+  -e CLIP_PORT \
+  -e CLIP_DEVICE \
+  -e CLIP_IN_CONTAINER \
+  -e HF_HOME=/opt/holoagent-clip/huggingface \
+  -e HF_HUB_OFFLINE=1 \
+  -e HF_HUB_DISABLE_XET=1 \
+  -e CLIP_TOKENIZER_PATH=/opt/holoagent-clip/tokenizer \
   -e ACTIVE_EXPLORATION_MAX_GOALS \
   -e FSR_HMSG_PATH \
   -e HOLOAGENT_DATA_ROOT="${DATA_ROOT}" \

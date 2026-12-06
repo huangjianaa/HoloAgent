@@ -26,16 +26,20 @@ CLIP_LOG_FILE="${RUNTIME}/clip-retriever.log"
 if [[ -n "${CLIP_RETRIEVER_URL:-}" ]]; then
   CLIP_URL="${CLIP_RETRIEVER_URL%/}"
   START_LOCAL_CLIP=0
+  CLIP_IN_CONTAINER=0
 else
   CLIP_URL="http://127.0.0.1:${CLIP_PORT}"
   START_LOCAL_CLIP=1
+  CLIP_IN_CONTAINER="${CLIP_IN_CONTAINER:-1}"
 fi
+CLIP_DEVICE="${CLIP_DEVICE:-cuda:0}"
 CLIP_MODEL="${CLIP_MODEL:-xlm-roberta-base-ViT-B-32}"
 CLIP_PRETRAINED="${CLIP_PRETRAINED:-laion5b_s13b_b90k}"
 CLIP_MODEL_ID="${CLIP_MODEL_ID:-${CLIP_MODEL}:${CLIP_PRETRAINED}}"
 CLIP_FAST_MATCH_MIN_SCORE="${CLIP_FAST_MATCH_MIN_SCORE:-0.20}"
 CLIP_INSTANCE_MIN_SCORE="${CLIP_INSTANCE_MIN_SCORE:-0.85}"
 export CLIP_RETRIEVER_URL="${CLIP_URL}" CLIP_MODEL CLIP_PRETRAINED CLIP_MODEL_ID CLIP_FAST_MATCH_MIN_SCORE CLIP_INSTANCE_MIN_SCORE
+export CLIP_PORT CLIP_DEVICE CLIP_IN_CONTAINER
 
 help_text() {
   cat <<'HELP'
@@ -183,6 +187,10 @@ start_clip_service() {
   local pid
   if [[ "${START_LOCAL_CLIP}" == 0 ]]; then
     clip_status
+    return 0
+  fi
+  if [[ "${CLIP_IN_CONTAINER}" == 1 ]]; then
+    printf 'CLIP：随仿真容器在 GPU 内启动\n'
     return 0
   fi
   if [[ ! -x "${CLIP_PYTHON}" ]]; then
