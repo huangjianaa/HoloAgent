@@ -1,1 +1,3 @@
 /.artifacts/holoagent-repro/
+__pycache__/
+*.pyc
