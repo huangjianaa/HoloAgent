@@ -15,6 +15,7 @@ from gazebo_msgs.msg import ModelStates
 from sensor_msgs.msg import LaserScan
 from rclpy.qos import qos_profile_sensor_data
 from scene import SCENE, WAYPOINTS, occupied
+from observed_map import ObservedMap
 from hmsg_scene_graph import HMSGSceneGraph, SEMANTIC_TARGET_PREFIX
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
@@ -47,6 +48,9 @@ class SimNavAdapter(Node):
         self.path_time = 0
         self.scan = []
         self.scan_time = 0
+        self.geometry_mode = os.environ.get('SIM_GEOMETRY_MODE') or 'prebuilt_geometry'
+        self.observed = None
+        self.last_map_update = 0
         self.speed = 0.0
         self.pose = None
         self.pose_time = None
@@ -64,6 +68,7 @@ class SimNavAdapter(Node):
         old_exploration = self.read_json('exploration_goal_command.json', {})
         self.last_exploration_request_id = old_exploration.get('request_id')
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.observed_pub = self.create_publisher(OccupancyGrid, '/observed_map', qos)
         self.create_subscription(OccupancyGrid, 'map', self.map_callback, qos)
         self.create_subscription(PoseWithCovarianceStamped, 'amcl_pose', self.pose_callback, qos)
         self.create_subscription(ModelStates, '/gazebo/model_states', self.world_callback, qos_profile_sensor_data)
@@ -88,12 +93,30 @@ class SimNavAdapter(Node):
         temporary.replace(target)
 
     def map_callback(self, msg):
+        if self.geometry_mode == 'online_unknown':
+            info = msg.info
+            self.map_info = info
+            self.observed = ObservedMap(info.width, info.height, info.resolution,
+                                        (info.origin.position.x, info.origin.position.y))
+            self.publish_observed_map()
+            return
         self.write_json('map.json', {
+            'geometry_mode': self.geometry_mode,
             'width': msg.info.width, 'height': msg.info.height,
             'resolution': msg.info.resolution,
             'origin': {'x': msg.info.origin.position.x, 'y': msg.info.origin.position.y},
             'data': list(msg.data),
         })
+
+    def publish_observed_map(self):
+        snapshot = self.observed.snapshot()
+        grid = OccupancyGrid()
+        grid.header.frame_id = 'map'
+        grid.header.stamp = self.get_clock().now().to_msg()
+        grid.info = self.map_info
+        grid.data = snapshot['data']
+        self.observed_pub.publish(grid)
+        self.write_json('map.json', snapshot)
 
     def pose_callback(self, msg):
         p = msg.pose.pose
@@ -125,10 +148,15 @@ class SimNavAdapter(Node):
                       r*math.sin(msg.angle_min+i*msg.angle_increment)]
                      for i,r in enumerate(msg.ranges) if i%3==0 and math.isfinite(r) and msg.range_min<=r<=msg.range_max]
         self.scan_time = time.time()
+        if self.observed is not None and self.world_pose and self.scan_time-self.last_map_update > .5:
+            self.observed.observe(self.world_pose, msg.ranges, msg.angle_min, msg.angle_increment,
+                                  msg.range_min, msg.range_max)
+            self.publish_observed_map()
+            self.last_map_update = self.scan_time
 
     def publish_state(self):
         self.write_json('state.json', {
-            'timestamp': time.time(), 'pose': self.pose, 'pose_updated_at': self.pose_time,
+            'geometry_mode': self.geometry_mode, 'timestamp': time.time(), 'pose': self.pose, 'pose_updated_at': self.pose_time,
             'nav_ready': (self.navigator_active and self.action_client.server_is_ready() and self.pose is not None
                           and self.world_pose is not None and time.time()-self.world_pose_time < 3),
             'target': self.current_target, 'last_result': self.last_result,

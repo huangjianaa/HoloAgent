@@ -1,5 +1,7 @@
 """Run with: python3 -m unittest discover -s sim/tests -v."""
+import base64
 import importlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 import numpy as np
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMP = tempfile.TemporaryDirectory()
@@ -103,6 +106,68 @@ class AgenticWebTests(unittest.TestCase):
         self.assertEqual(request.args[0], 'http://127.0.0.1:19999/v1/chat/completions')
         self.assertEqual(request.kwargs['json']['model'], 'shared-planning-vision-model')
         self.assertEqual(request.kwargs['headers']['Authorization'], 'Bearer shared-secret')
+
+    def test_qwen_flash_grounding_accepts_native_and_wrapped_boxes(self):
+        settings = web.ModelSettings(model='Qwen3.8-Flash-Next', api_key='test-key')
+        box = [635, 595, 696, 703]
+        expected = [{'label': '黑色假山', 'bbox': [.635, .595, .696, .703], 'confidence': .9}]
+        for result in (
+            [{'label': '黑色假山', 'bbox_2d': box, 'confidence': .9}],
+            {'detections': [{'label': '黑色假山', 'bbox': box, 'confidence': .9}]},
+            [],
+        ):
+            with self.subTest(result=result), patch.object(web.requests, 'post') as post:
+                post.return_value.json.return_value = {
+                    'id': 'test-request',
+                    'choices': [{'finish_reason': 'stop', 'message': {
+                        'content': '\n\n```json\n' + json.dumps(result) + '\n```',
+                    }}],
+                }
+                boxes, request_id, _ = web._visual_detections(settings, '导航到黑色假山', 'test-image')
+                self.assertEqual(boxes, expected if result else [])
+                self.assertEqual(request_id, 'test-request')
+                payload = post.call_args.kwargs['json']
+                self.assertNotIn('chat_template_kwargs', payload)
+                self.assertIn('到 1000', payload['messages'][0]['content'][1]['text'])
+
+    def test_qwen_flash_crop_review_adds_context_for_clipped_box(self):
+        settings = web.ModelSettings(model='Qwen3.8-Flash-Next', api_key='test-key')
+        with patch.object(web.requests, 'post') as post:
+            post.return_value.json.side_effect = [
+                {'choices': [{'message': {'content': content}}]}
+                for content in ['深灰色岩石假山', 'MATCH']
+            ]
+            review = web._review_visual_crop(settings, '导航到黑色假山',
+                                             np.zeros((30, 30, 3), dtype=np.uint8), (0, 10, 10, 20))
+        self.assertTrue(review['confirmed'])
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs['json']['chat_template_kwargs'], {'enable_thinking': False})
+        image_url = post.call_args_list[0].kwargs['json']['messages'][0]['content'][0]['image_url']['url']
+        with Image.open(BytesIO(base64.b64decode(image_url.split(',', 1)[1]))) as crop:
+            self.assertEqual(crop.size, (16, 22))
+
+    def test_qwen_flash_grounding_retries_exhausted_reasoning_budget(self):
+        settings = web.ModelSettings(model='Qwen3.8-Flash-Next', api_key='test-key')
+        with patch.object(web.requests, 'post') as post:
+            post.return_value.json.side_effect = [
+                {'choices': [{'finish_reason': 'length', 'message': {'content': None}}]},
+                {'choices': [{'finish_reason': 'stop', 'message': {'content': '[]'}}]},
+            ]
+            boxes, _, _ = web._visual_detections(settings, '找盆栽', 'test-image')
+        self.assertEqual(boxes, [])
+        first, retry = post.call_args_list
+        self.assertNotIn('chat_template_kwargs', first.kwargs['json'])
+        self.assertEqual(retry.kwargs['json']['chat_template_kwargs'], {'enable_thinking': False})
+
+    def test_visual_grounding_reports_truncated_model_output(self):
+        with patch.object(web.requests, 'post') as post:
+            post.return_value.json.return_value = {
+                'choices': [{'finish_reason': 'length', 'message': {'content': None}}],
+            }
+            with self.assertRaises(web.HTTPException) as raised:
+                web._visual_detections(web.manager.settings, '找盆栽', 'test-image')
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertIn('长度上限', raised.exception.detail)
 
     def test_missing_model_and_stale_nav_do_not_launch(self):
         web.manager.settings.api_key = ''
@@ -256,6 +321,26 @@ class AgenticWebTests(unittest.TestCase):
                  camera_offset=np.asarray([.069, -.047, .117]),
                  intrinsics=np.asarray([554.26, 554.26, 319.5, 239.5]),
                  timestamp=np.asarray(timestamp or time.time()))
+
+    def test_hollow_frame_uses_rim_depth(self):
+        scene = {**web.SCENE, 'gaussians': {'source_count': 1}, 'waypoints': {}}
+        graph = web.HMSGSceneGraph(scene, memory_path=self.runtime / 'memory' / 'hmsg.json')
+        depth = np.full((480, 640), 6.0, dtype=np.float32)
+        depth[100:300, 200:225] = 2.0
+        depth[100:300, 375:400] = 2.0
+        np.savez(self.telemetry / 'camera-frame.npz',
+                 rgb=np.zeros((480, 640, 3), dtype=np.uint8), depth=depth,
+                 robot_pose=np.zeros(4), camera_offset=np.zeros(3),
+                 intrinsics=np.asarray([554., 554., 319.5, 239.5]),
+                 timestamp=np.asarray(time.time()), T_world_camera=np.eye(4))
+        box = [{'label': '圆形框', 'bbox': [200/640, 100/480, 400/640, 300/480], 'confidence': .9}]
+        review = {'confirmed': True, 'caption': '白色、独立的中空圆环'}
+        with patch.multiple(web, SCENE=scene, SCENE_GRAPH=graph), patch.object(
+                web, '_visual_detections', return_value=(box, 'test', 1)), patch.object(
+                web, '_review_visual_crop', return_value=review):
+            response = self.client.post('/api/scene-graph/ground', json={'query': '导航到圆形框'})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['grounding']['detections'][0]['depth_m'], 2.0)
 
     def test_grounding_records_exploration_view_and_survives_restart(self):
         self.write_camera_frame()

@@ -14,8 +14,6 @@ fi
 
 IMAGE="${IMAGE:-holoagent-sim:latest}"
 SIM_TIMEOUT="${SIM_TIMEOUT:-0}"
-DEMO_NAVIGATION="${DEMO_NAVIGATION:-0}"
-DEMO_EXIT_AFTER_NAV="${DEMO_EXIT_AFTER_NAV:-0}"
 AGENT_INSTRUCTION="${AGENT_INSTRUCTION:-}"
 SIM_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "${SIM_DIR}/.." && pwd)"
@@ -31,7 +29,16 @@ if [[ -d "${DATA_ROOT}" ]]; then
 fi
 mkdir -p "${SIM_DIR}/runtime/${ROS_DOMAIN_ID:-42}"
 
-exec docker run --rm --init \
+SIM_RENDER_BACKEND="${SIM_RENDER_BACKEND:-cpu}"
+if [[ "$SIM_RENDER_BACKEND" == gsplat ]]; then
+  bash "$SIM_DIR/gsplat_container.sh" start
+  trap 'bash "$SIM_DIR/gsplat_container.sh" stop' EXIT
+elif [[ "$SIM_RENDER_BACKEND" != cpu ]]; then
+  printf 'Unknown SIM_RENDER_BACKEND: %s\n' "$SIM_RENDER_BACKEND" >&2
+  exit 2
+fi
+
+RUN=(docker run --rm --init \
   "${DOCKER_MODE[@]}" \
   --name "holoagent-sim-${ROS_DOMAIN_ID:-42}" \
   --gpus all \
@@ -46,10 +53,13 @@ exec docker run --rm --init \
   -e AGENTIC_PYTHON="${AGENTIC_PYTHON}" \
   -e AGENTIC_RUNTIME_DIR=/var/lib/holoagent \
   -e SIM_TIMEOUT="${SIM_TIMEOUT}" \
-  -e DEMO_NAVIGATION="${DEMO_NAVIGATION}" \
-  -e DEMO_EXIT_AFTER_NAV="${DEMO_EXIT_AFTER_NAV}" \
   -e AGENT_INSTRUCTION="${AGENT_INSTRUCTION}" \
   -e ROS_DOMAIN_ID \
+  -e SIM_START_XY \
+  -e SIM_START_YAW \
+  -e SIM_EPISODE_ID \
+  -e SIM_GEOMETRY_MODE \
+  -e SIM_RENDER_BACKEND="$SIM_RENDER_BACKEND" \
   -e GAZEBO_MASTER_URI \
   -e ROBOT_BRIDGE_PORT \
   -e CONTROL_CENTER_PORT \
@@ -71,4 +81,9 @@ exec docker run --rm --init \
   -e FSR_HMSG_PATH \
   -e HOLOAGENT_DATA_ROOT="${DATA_ROOT}" \
   -e NAV_RECOVERY_DISABLED \
-  "${IMAGE}" /opt/holoagent/agentic_simulation.sh
+  "${IMAGE}" /opt/holoagent/agentic_simulation.sh)
+if [[ "$SIM_RENDER_BACKEND" == cpu ]]; then
+  exec "${RUN[@]}"
+fi
+"${RUN[@]}"
+if (( ${#DOCKER_MODE[@]} )); then trap - EXIT; fi

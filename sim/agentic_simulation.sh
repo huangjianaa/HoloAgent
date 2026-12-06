@@ -43,12 +43,37 @@ trap cleanup EXIT INT TERM
 SCENE_DIR="${HOME}/flyfield-scene"
 export SIM_SCENE_DIR="${SCENE_DIR}"
 export SIM_SCENE_PLY="${SIM_SCENE_PLY:-/opt/holoagent/flyfield-scanner.ply}"
-python3 /opt/holoagent/scene.py "${SCENE_DIR}" "${SIM_SCENE_PLY}"
-read -r SIM_SPAWN_X SIM_SPAWN_Y SIM_SPAWN_Z < <(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["spawn"])' "${SCENE_DIR}/scene.json")
-export SIM_SPAWN_X SIM_SPAWN_Y SIM_SPAWN_Z
+python3 /opt/holoagent/scene.py "${SCENE_DIR}" "${SIM_SCENE_PLY}" --object-goals
+if [[ "${SIM_RENDER_BACKEND:-cpu}" == cpu ]]; then
+  c++ -O3 -std=c++17 -shared -fPIC -fopenmp /opt/holoagent/gaussian_raster.cpp \
+    -o "${SCENE_DIR}/gaussian_raster.so"
+fi
+read -r SIM_SPAWN_X SIM_SPAWN_Y SIM_SPAWN_Z SIM_SPAWN_YAW < <(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(*d["spawn"], d["spawn_yaw"])' "${SCENE_DIR}/scene.json")
+export SIM_SPAWN_X SIM_SPAWN_Y SIM_SPAWN_Z SIM_SPAWN_YAW
 LAUNCH_ARGS=(headless:=True use_rviz:=False "world:=${SCENE_DIR}/flyfield.world"
   "map:=${SCENE_DIR}/flyfield.yaml" "x_pose:=${SIM_SPAWN_X}" "y_pose:=${SIM_SPAWN_Y}"
-  "z_pose:=${SIM_SPAWN_Z}")
+  "z_pose:=${SIM_SPAWN_Z}" "yaw:=${SIM_SPAWN_YAW}")
+
+export SIM_GEOMETRY_MODE="${SIM_GEOMETRY_MODE:-prebuilt_geometry}"
+case "${SIM_GEOMETRY_MODE}" in
+  prebuilt_geometry) ;;
+  online_unknown)
+    NAV2_PARAMS="${SCENE_DIR}/nav2-observed.yaml"
+    python3 - "${NAV2_PARAMS}" <<'PYCFG'
+from pathlib import Path
+import sys
+import yaml
+data = yaml.safe_load(Path('/opt/ros/humble/share/nav2_bringup/params/nav2_params.yaml').read_text())
+params = data['global_costmap']['global_costmap']['ros__parameters']
+params['static_layer']['map_topic'] = '/observed_map'
+params['track_unknown_space'] = True
+data['planner_server']['ros__parameters']['GridBased']['allow_unknown'] = False
+Path(sys.argv[1]).write_text(yaml.safe_dump(data))
+PYCFG
+    LAUNCH_ARGS+=("params_file:=${NAV2_PARAMS}")
+    ;;
+  *) printf 'Unknown SIM_GEOMETRY_MODE: %s\n' "${SIM_GEOMETRY_MODE}" >&2; exit 2 ;;
+esac
 
 if [[ "${SIM_TIMEOUT}" == "0" ]]; then
   ros2 launch nav2_bringup tb3_simulation_launch.py \
@@ -83,6 +108,7 @@ source = os.environ["BRIDGE_SOURCE"]
 target = os.path.join(os.environ["HOME"], "bridge_config.yaml")
 with open(source, encoding="utf-8") as stream:
     config = yaml.safe_load(stream)
+config["http"]["host"] = "127.0.0.1"
 config["http"]["port"] = int(os.environ["ROBOT_BRIDGE_PORT"])
 config["control_url"] = os.environ["CONTROL_CENTER_URL"]
 with open(target, "w", encoding="utf-8") as stream:
@@ -130,27 +156,6 @@ printf 'Agentic services ready: robot_bridge=%s control_center=%s\n' \
 if [[ "${NAV_RECOVERY_DISABLED:-0}" != "1" ]]; then
   python3 /opt/holoagent/nav_recovery.py &
   PIDS+=("$!")
-fi
-
-if [[ "${DEMO_NAVIGATION:-0}" == "1" ]]; then
-  curl -sf -X POST "${CONTROL_CENTER_URL}/trigger/one_point_1?robot_id=11" >/dev/null
-  REACHED=0
-  for _ in $(seq 1 120); do
-    if curl -sf "${CONTROL_CENTER_URL}/robot_reached/11?target=one_point_1" | \
-      grep -Eq '"reached"[[:space:]]*:[[:space:]]*true'; then
-      REACHED=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ "${REACHED}" != "1" ]]; then
-    printf 'Navigation closed-loop verification failed\n' >&2
-    exit 1
-  fi
-  printf 'Navigation closed-loop verified: one_point_1 reached by robot 11\n'
-  if [[ "${DEMO_EXIT_AFTER_NAV:-0}" == "1" ]]; then
-    exit 0
-  fi
 fi
 
 if [[ -n "${AGENT_INSTRUCTION:-}" ]]; then

@@ -17,10 +17,10 @@ import threading
 import time
 import uuid
 
-from fastapi import HTTPException, WebSocket, WebSocketDisconnect
-from scene import SCENE
+from fastapi import HTTPException, Request, WebSocket, WebSocketDisconnect
+from scene import PLY_PATH, SCENE
 from hmsg_scene_graph import HMSGSceneGraph, SEMANTIC_TARGET_PREFIX
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import requests
@@ -29,6 +29,7 @@ from PIL import Image
 from image_codec import encode_rgb_png
 from agent_memory import append_episode
 from active_explorer import PLYPerceptualExplorer
+from observed_map import online_frontiers
 
 HERE = Path(__file__).resolve().parent
 
@@ -56,6 +57,7 @@ SCENE_GRAPH = HMSGSceneGraph(SCENE, memory_path=RUNTIME / 'memory' / 'hmsg.json'
 BRIDGE = os.environ.get('ROBOT_11_URL', 'http://127.0.0.1:8000').rstrip('/')
 CONTROL = os.environ.get('MULTI_ROBOT_CONTROL_CENTER_URL', 'http://127.0.0.1:8080').rstrip('/')
 CLIP_RETRIEVER_URL = os.environ.get('CLIP_RETRIEVER_URL', '').rstrip('/')
+QWEN_FLASH_NEXT = 'qwen3.8-flash-next'
 PYTHON = os.environ.get(
     'AGENTIC_PYTHON', str(ROOT.parent / 'HoloAgent-venv' / 'bin' / 'python'))
 EXPLORER = None
@@ -118,6 +120,13 @@ class SceneFastRetrieveRequest(BaseModel):
 class SceneGroundingRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     exploration_goal_id: str | None = Field(default=None, max_length=120)
+    task_id: str | None = Field(default=None, max_length=32)
+    min_frame_timestamp: float | None = Field(default=None, ge=0)
+
+
+class HistoricalReview(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    object_id: str = Field(min_length=1, max_length=120)
 
 
 class SceneExplorationRequest(BaseModel):
@@ -190,6 +199,7 @@ class TaskManager:
             'user_clarification_received', 'navigation_failed',
             'clip_fast_retrieval_completed', 'clip_fast_retrieval_unavailable',
             'semantic_arrival_verified', 'semantic_arrival_verification_failed',
+            'semantic_target_confirmed_before_navigation', 'semantic_arrival_position_confirmed',
             'scene_memory_object_verified', 'scene_memory_object_not_found',
             'scene_memory_verification_update_failed',
             'scene_memory_user_correction_recorded', 'scene_memory_user_correction_failed',
@@ -231,7 +241,7 @@ class TaskManager:
             task['state'] = 'completed' if self.process.returncode == 0 and snapshot.get('status') == 'completed' else 'failed'
             if task['state'] == 'failed':
                 reasons = [e.get('payload', {}).get('reason') for e in snapshot.get('events', []) if e.get('event_type') == 'dag_generation_failed']
-                fallback = ('无法生成有效任务，请使用机器人11和点位1–4，或检查模型返回的计划。'
+                fallback = ('无法生成有效任务，请检查视觉和规划记录。'
                             if snapshot.get('status') == 'planning_failed'
                             else snapshot.get('execution_conclusion') or snapshot.get('validation_conclusion'))
                 task['error'] = snapshot.get('error') or next((r for r in reversed(reasons) if r), None) or fallback or '任务执行失败，请检查模型设置和执行记录。'
@@ -243,6 +253,10 @@ class TaskManager:
     def start(self, instruction):
         with self.lock:
             self.refresh()
+            if SCENE.get('gaussians') and not SCENE.get('waypoints') and re.fullmatch(
+                    r'(?:请|請)?(?:导航到|導航到|前往|去|navigate to|go to)?\s*(?:区域|區域|点位|點位|one_point_|zone|region|point)\s*[1-4][。！.!]?',
+                    instruction.strip(), re.IGNORECASE):
+                raise HTTPException(422, '旧扫描区域指令已停用。请描述可见物体。')
             if self.active:
                 raise HTTPException(409, '机器人正在执行任务，请等待完成或先停止。')
             if not self.config()['configured']:
@@ -368,6 +382,14 @@ app.router.lifespan_context = lifespan
 app.mount('/assets', StaticFiles(directory=HERE / 'web'), name='assets')
 
 
+@app.middleware('http')
+async def retired_simulation_targets(request: Request, call_next):
+    if (SCENE.get('gaussians') and not SCENE.get('waypoints')
+            and re.fullmatch(r'/trigger/(?:one|multi)_point_[1-4]', request.url.path)):
+        return JSONResponse({'detail': '旧扫描点位已停用。'}, status_code=410)
+    return await call_next(request)
+
+
 @app.get('/', include_in_schema=False)
 def index():
     return FileResponse(HERE / 'web/index.html')
@@ -461,13 +483,51 @@ def sim_scene_points():
     return FileResponse(path, media_type='application/octet-stream', filename=path.name)
 
 
+@app.get('/api/sim/scene.ply')
+def sim_scene_ply():
+    if not SCENE.get('gaussians') or not PLY_PATH.is_file():
+        raise HTTPException(503, '3DGS 扫描尚不可用。')
+    return FileResponse(PLY_PATH, media_type='application/octet-stream',
+                        headers={'Cache-Control': 'private, must-revalidate'})
+
+
+@app.get('/api/sim/gaussians')
+def sim_gaussians():
+    path = SIM_SCENE_DIR / 'flyfield-browser-gaussians.bin'
+    if not path.is_file():
+        raise HTTPException(503, '扫描高斯资产尚未生成。')
+    return FileResponse(path, media_type='application/octet-stream')
+
+
+def _camera_image(frame_id, channel):
+    camera = sim_state()['camera']
+    if not camera['connected']:
+        raise HTTPException(503, '扫描相机帧暂不可用。')
+    frame_id = frame_id or camera.get('frame_id', '')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}:\d{1,12}', frame_id):
+        path = TELEMETRY / 'camera-rgb.png' if channel == 'rgb' else None
+        if path is None or not path.is_file():
+            raise HTTPException(404, '相机帧不存在。')
+    else:
+        episode, _ = frame_id.split(':')
+        path = TELEMETRY / 'frames' / f'{frame_id}-{channel}.png'
+        if episode != camera.get('episode_id') or not path.is_file():
+            raise HTTPException(404, '相机帧已过期或不存在。')
+    try:
+        return Response(path.read_bytes(), media_type='image/png',
+                        headers={'Cache-Control': 'no-store', 'X-Frame-Id': frame_id})
+    except FileNotFoundError as exc:
+        raise HTTPException(404, '相机帧已过期。') from exc
+
+
+@app.get('/api/sim/camera/depth')
+def sim_depth(t: str | None = None):
+    return _camera_image(t, 'depth')
+
+
 @app.get('/api/sim/camera')
-def sim_camera():
-    path = TELEMETRY / 'camera-rgb.png'
-    camera = read_json(TELEMETRY / 'camera-state.json', {})
-    if not path.is_file() or time.time() - camera.get('timestamp', 0) >= 2.0:
-        raise HTTPException(503, 'PLY 虚拟相机画面尚不可用。')
-    return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-store'})
+def sim_camera(t: str | None = None):
+    return _camera_image(t, 'rgb')
 
 
 @app.websocket('/api/sim/live')
@@ -583,6 +643,11 @@ def _exploration_plan(request: SceneExplorationRequest):
     map_data = read_json(TELEMETRY / 'map.json', {})
     if not map_data:
         raise HTTPException(503, '等待 Nav2 占据地图后再规划主动探索。')
+    if map_data.get('geometry_mode') == 'online_unknown':
+        try:
+            return online_frontiers(map_data, pose, set(request.excluded_goal_ids), request.max_candidates)
+        except ValueError as exc:
+            raise HTTPException(503, str(exc)) from exc
     preferred = list(dict.fromkeys(request.preferred_waypoints))
     unknown = set(preferred) - set(SCENE.get('waypoints', {}))
     if unknown:
@@ -656,6 +721,192 @@ def explore_scene(request: SceneExplorationRequest):
     raise HTTPException(503, '仿真导航适配器未确认探索目标。')
 
 
+def _vision_response(settings, prompt, image_data=None, *, max_tokens, disable_thinking=False):
+    if image_data is None:
+        content = prompt
+    else:
+        content = [
+            {'type': 'image_url', 'image_url': {
+                'url': 'data:image/png;base64,' + image_data, 'detail': 'high',
+            }},
+            {'type': 'text', 'text': prompt},
+        ]
+    messages = [{'role': 'user', 'content': content}]
+    headers = {'Content-Type': 'application/json'}
+    qwen_flash = settings.provider == 'openai' and settings.model.casefold() == QWEN_FLASH_NEXT
+    if settings.provider == 'azure':
+        endpoint = settings.base_url.rstrip('/')
+        url = (f'{endpoint}/openai/deployments/{settings.model}/chat/completions'
+               f'?api-version={settings.api_version}')
+        headers['api-key'] = settings.api_key
+        payload = {'messages': messages, 'temperature': 0}
+    else:
+        endpoint = (settings.base_url or 'https://api.openai.com/v1').rstrip('/')
+        url = endpoint if endpoint.endswith('/chat/completions') else endpoint + '/chat/completions'
+        headers['Authorization'] = 'Bearer ' + settings.api_key
+        payload = {'model': settings.model, 'messages': messages, 'temperature': 0}
+        if qwen_flash and disable_thinking:
+            # The gateway counts reasoning against max_tokens, including short MATCH verdicts.
+            payload['chat_template_kwargs'] = {'enable_thinking': False}
+    payload['max_tokens'] = max_tokens
+    vlm_started = time.monotonic()
+    try:
+        response = requests.post(url, headers=headers, json=payload, timeout=(5, 45))
+        response.raise_for_status()
+        response_data = response.json()
+        choice = response_data['choices'][0]
+        content = choice['message'].get('content')
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        suffix = f'（HTTP {status}）' if status else ''
+        raise HTTPException(502, '视觉模型请求失败或不支持图像输入' + suffix + '。') from exc
+    if isinstance(content, list):
+        content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
+    if choice.get('finish_reason') == 'length':
+        if qwen_flash and not disable_thinking:
+            content, request_id, _ = _vision_response(
+                settings, prompt, image_data, max_tokens=max_tokens, disable_thinking=True)
+            return content, request_id, round((time.monotonic()-vlm_started)*1000)
+        raise HTTPException(502, '视觉模型达到生成长度上限，未返回完整结果。')
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(502, '视觉模型没有返回最终答案。')
+    return content.strip(), response_data.get('id'), round((time.monotonic()-vlm_started)*1000)
+
+
+def _visual_detections(settings, query, image_data):
+    qwen_grounding = (settings.model.casefold() == QWEN_FLASH_NEXT
+                     or re.search(r'qwen[\w.-]*(?:vl|vision)', settings.model, re.I))
+    coordinate_max = 1000 if qwen_grounding else 1
+    prompt = (
+        '只在图中寻找用户描述的目标，必须匹配可见的颜色、形状和位置限定。'
+        '找不到、太模糊或无法判断时输出 {"detections":[]}。'
+        '看见时输出 {"detections":[{"label":"物体名","bbox":[x1,y1,x2,y2],"confidence":0.9}]}。'
+        f'bbox 为左上至右下、相对整张图宽高归一化到 0 到 {coordinate_max}。'
+        '置信度从 0 到 1。只输出 JSON，最多五个实例。'
+    )
+    content, request_id, vlm_ms = _vision_response(
+        settings, prompt + '\n用户指令：' + query, image_data, max_tokens=350)
+    fenced = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', content, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        content = fenced.group(1)
+    start = re.search(r'[\[{]', content)
+    try:
+        end = content.rfind(']' if start and start.group() == '[' else '}')
+        result = json.loads(content[start.start():end + 1]) if start and end >= 0 else None
+    except ValueError as exc:
+        raise HTTPException(502, '视觉模型返回了无效 JSON，未登记任何场景目标。') from exc
+    detections = result.get('detections') if isinstance(result, dict) else result
+    if not isinstance(detections, list):
+        raise HTTPException(502, '视觉模型未返回检测列表，请确认模型支持图像定位。')
+    projected = []
+    for raw in detections[:5]:
+        if not isinstance(raw, dict):
+            continue
+        box_key, scale = ('bbox_2d', 1000) if 'bbox_2d' in raw else ('bbox', coordinate_max)
+        coords = raw.get(box_key)
+        if not isinstance(coords, list) or len(coords) != 4:
+            continue
+        try:
+            label = str(raw.get('label') or '').strip()[:80]
+            bbox = [float(value)/scale for value in coords]
+            confidence = float(raw['confidence'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if (label and label not in {'物体名', '目标名称', '物品名称', 'object'} and all(math.isfinite(v) and 0 <= v <= 1 for v in bbox)
+                and bbox[0] < bbox[2] and bbox[1] < bbox[3] and .55 <= confidence <= 1):
+            projected.append({'label': label, 'bbox': bbox, 'confidence': confidence})
+    return projected, request_id, vlm_ms
+
+
+def _review_visual_crop(settings, query, rgb, box):
+    left, top, right, bottom = box
+    height, width = rgb.shape[:2]
+    caption_prompt = ('客观描述图像中央主体在现实中的物品类别、颜色和形状，最多30个汉字。'
+                      '若是多个独立物品，说出它们。不要猜测完全看不出的物品。')
+    if (settings.model.casefold() == QWEN_FLASH_NEXT
+            and (left == 0 or top == 0 or right == width or bottom == height)):
+        # A clipped close-up needs surrounding context to distinguish texture from shape.
+        pad_x, pad_y = round(.65 * (right-left)), round(.65 * (bottom-top))
+        left, right = max(0, left-pad_x), min(width, right+pad_x)
+        top, bottom = max(0, top-pad_y), min(height, bottom+pad_y)
+        caption_prompt = ('观察图中前景主体，结合可见的整体轮廓、表面纹理和周围环境，描述它可能是什么物品、颜色和形状。'
+                          '即使主体被画面边缘裁切，也描述能辨认的部分。最多50个汉字。')
+    image = encode_rgb_png(np.ascontiguousarray(rgb[top:bottom, left:right]))
+    caption, caption_id, caption_ms = _vision_response(
+        settings, caption_prompt,
+        base64.b64encode(image).decode('ascii'), max_tokens=90, disable_thinking=True)
+    target = re.sub(r'^(?:请\s*)?(?:导航到|前往|寻找|找到|找|去|navigate to|find)\s*',
+                    '', query, flags=re.I)
+    if not target:
+        target = query
+    prompt = (
+        f'请求目标是“{target}”。独立视觉观察记录为“{caption}”。'
+        '如果记录明确支持同一物品类别和主要属性，输出 MATCH。'
+        '必须比较主体的类别。形状或颜色相似但类别不同，或只有别的物品的一个局部符合形状时，输出 REJECT。'
+        '例如目标是圆形框，独立的中空圆环或由支架固定的环形结构输出 MATCH；'
+        '钟表、风扇圆形网罩或照片上的圆形输出 REJECT。'
+        '描述不清楚时输出 REJECT。'
+        '只允许输出 REJECT 或 MATCH 这一个单词。')
+    verdict, verdict_id, verdict_ms = _vision_response(
+        settings, prompt, max_tokens=12, disable_thinking=True)
+    return {'confirmed': verdict.strip().upper() == 'MATCH', 'caption': caption[:180],
+            'request_ids': [caption_id, verdict_id], 'vlm_ms': caption_ms+verdict_ms}
+
+
+@app.get('/api/scene-graph/evidence/{frame_sha256}')
+def visual_evidence(frame_sha256: str):
+    if not re.fullmatch(r'[0-9a-f]{20}', frame_sha256):
+        raise HTTPException(404, '视觉证据不存在。')
+    path = RUNTIME / 'memory' / 'views' / f'{frame_sha256}.png'
+    if not path.is_file():
+        raise HTTPException(404, '视觉证据已不可用。')
+    return FileResponse(path, media_type='image/png')
+
+
+@app.post('/api/scene-graph/review')
+def review_history(request: HistoricalReview):
+    match = SCENE_GRAPH.get_object(request.object_id)
+    if not match or match.get('source') != 'virtual_rgbd_vlm':
+        raise HTTPException(404, '历史视觉候选不存在。')
+    observations = (match.get('evidence') or {}).get('observations') or []
+    frame_hash = (observations[-1].get('frame_sha256') or '') if observations else ''
+    if not re.fullmatch(r'[0-9a-f]{20}', frame_hash):
+        raise HTTPException(404, '历史候选缺少视觉证据。')
+    path = RUNTIME / 'memory' / 'views' / f'{frame_hash}.png'
+    if not path.is_file():
+        raise HTTPException(404, '历史候选图像已不可用。')
+    with manager.lock:
+        settings = manager.settings.model_copy(deep=True)
+    if not settings.api_key:
+        raise HTTPException(409, '视觉模型尚未配置。')
+    image = path.read_bytes()
+    data = base64.b64encode(image).decode('ascii')
+    detections, request_id, latency = _visual_detections(settings, request.query, data)
+    # Tie the model response to the previously observed instance in this image.
+    original = observations[-1].get('bbox')
+    confirmed = False
+    if isinstance(original, list) and len(original) == 4:
+        for item in detections:
+            x1, y1, x2, y2 = (value*size for value, size in zip(item['bbox'], (640,480,640,480)))
+            intersection = (max(0,min(x2,original[2])-max(x1,original[0]))
+                            * max(0,min(y2,original[3])-max(y1,original[1])))
+            union = ((x2-x1)*(y2-y1)+(original[2]-original[0])*(original[3]-original[1])
+                     - intersection)
+            if union > 0 and intersection/union >= .25:
+                if SCENE.get('gaussians') and not SCENE.get('waypoints'):
+                    with Image.open(BytesIO(image)) as frame:
+                        rgb = np.asarray(frame.convert('RGB'))
+                    review = _review_visual_crop(settings, request.query, rgb, (
+                        int(x1), int(y1), math.ceil(x2), math.ceil(y2)))
+                    latency += review['vlm_ms']
+                    confirmed = review['confirmed']
+                else:
+                    confirmed = True
+                break
+    return {'confirmed': confirmed, 'frame_sha256': frame_hash, 'detections': detections,
+            'model': settings.model, 'request_id': request_id, 'vlm_ms': latency}
+
+
 @app.post('/api/scene-graph/ground')
 def ground_scene_graph_target(request: SceneGroundingRequest):
     """Detect a requested object in one scan-derived RGB-D frame and add it to HMSG."""
@@ -676,8 +927,12 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
             camera_offset = np.asarray(packet['camera_offset'], dtype=np.float64).tolist()
             intrinsics = np.asarray(packet['intrinsics'], dtype=np.float64).tolist()
             frame_timestamp = float(packet['timestamp'])
+            frame_id = str(packet['frame_id']) if 'frame_id' in packet else str(frame_timestamp)
+            optical = packet['T_world_camera'] if 'T_world_camera' in packet else None
     except (OSError, ValueError, KeyError) as exc:
         raise HTTPException(503, 'PLY 虚拟相机帧文件无效，请重启仿真。') from exc
+    if (request.min_frame_timestamp is not None and frame_timestamp <= request.min_frame_timestamp):
+        raise HTTPException(409, '尚未收到到点之后的新相机帧。')
     if time.time() - frame_timestamp >= 2.0:
         raise HTTPException(503, 'PLY 虚拟相机帧已过期，请等待新帧。')
     if (rgb.shape != (480, 640, 3) or depth.shape != (480, 640)
@@ -707,60 +962,7 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
     image_data = base64.b64encode(png_bytes).decode('ascii')
     frame_sha256 = hashlib.sha256(rgb.tobytes()).hexdigest()[:20]
     view_id = SCENE_GRAPH.view_identifier(SCENE.get('id', ''), robot_pose)
-    prompt = (
-        '你是机器人视觉目标定位模块。只检查图像中实际可见、与用户目标匹配的物体。'
-        '图像由稀疏扫描点云投影而来；看不清、被遮挡或无法确认时必须返回空 detections，不能猜测。'
-        '必须同时满足用户描述中的位置和关系限定；画面无法证明“前台”等限定时不要忽略限定去返回其他同类物体。'
-        '最多返回 5 个实例。只输出 JSON，不要 Markdown，格式为：'
-        '{"detections":[{"label":"简短物体名","bbox":[x1,y1,x2,y2],"confidence":0.0}]}'
-        'bbox 是相对于图像宽高归一化到 0 到 1 的左上角和右下角坐标；confidence 必须在 0 到 1。'
-    )
-    messages = [
-        {'role': 'system', 'content': prompt},
-        {'role': 'user', 'content': [
-            {'type': 'text', 'text': '要找的目标：' + query},
-            {'type': 'image_url', 'image_url': {
-                'url': 'data:image/png;base64,' + image_data, 'detail': 'high',
-            }},
-        ]},
-    ]
-    headers = {'Content-Type': 'application/json'}
-    if settings.provider == 'azure':
-        endpoint = settings.base_url.rstrip('/')
-        url = (f'{endpoint}/openai/deployments/{settings.model}/chat/completions'
-               f'?api-version={settings.api_version}')
-        headers['api-key'] = settings.api_key
-        payload = {'messages': messages, 'temperature': 0}
-    else:
-        endpoint = (settings.base_url or 'https://api.openai.com/v1').rstrip('/')
-        url = endpoint if endpoint.endswith('/chat/completions') else endpoint + '/chat/completions'
-        headers['Authorization'] = 'Bearer ' + settings.api_key
-        payload = {'model': settings.model, 'messages': messages, 'temperature': 0}
-    try:
-        response = requests.post(url, headers=headers, json=payload, timeout=(5, 45))
-        response.raise_for_status()
-        response_data = response.json()
-        content = response_data['choices'][0]['message']['content']
-    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
-        status = getattr(getattr(exc, 'response', None), 'status_code', None)
-        suffix = f'（HTTP {status}）' if status else ''
-        raise HTTPException(502, '视觉模型请求失败或不支持图像输入' + suffix + '。') from exc
-    if isinstance(content, list):
-        content = ''.join(part.get('text', '') for part in content if isinstance(part, dict))
-    if not isinstance(content, str):
-        raise HTTPException(502, '视觉模型没有返回可解析的目标结果。')
-    content = content.strip()
-    fenced = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', content, flags=re.DOTALL | re.IGNORECASE)
-    if fenced:
-        content = fenced.group(1)
-    start, end = content.find('{'), content.rfind('}')
-    try:
-        result = json.loads(content[start:end + 1]) if start >= 0 and end > start else {}
-    except ValueError as exc:
-        raise HTTPException(502, '视觉模型返回了无效 JSON，未登记任何场景目标。') from exc
-    detections = result.get('detections') if isinstance(result, dict) else None
-    if not isinstance(detections, list):
-        raise HTTPException(502, '视觉模型结果缺少 detections 列表，未登记任何场景目标。')
+    detections, model_request_id, vlm_ms = _visual_detections(settings, query, image_data)
 
     fx, fy, cx, cy = intrinsics
     robot_x, robot_y, robot_z, yaw = robot_pose
@@ -769,24 +971,29 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
     camera_y = robot_y + offset_forward * math.sin(yaw) + offset_left * math.cos(yaw)
     camera_z = robot_z + offset_up
     accepted = []
-    for detection in detections[:5]:
-        if not isinstance(detection, dict):
-            continue
-        try:
-            label = str(detection.get('label', '')).strip()[:80]
-            bbox = [float(value) for value in detection['bbox']]
-            confidence = float(detection['confidence'])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if (not label or len(bbox) != 4 or not all(math.isfinite(v) and 0 <= v <= 1 for v in bbox)
-                or not math.isfinite(confidence) or confidence < .55 or confidence > 1):
-            continue
+    rejected = []
+    for detection in detections:
+        label, confidence, bbox = detection['label'], detection['confidence'], detection['bbox']
         x1, y1, x2, y2 = bbox
         left, right = max(0, int(x1 * 640)), min(640, math.ceil(x2 * 640))
         top, bottom = max(0, int(y1 * 480)), min(480, math.ceil(y2 * 480))
         if right - left < 4 or bottom - top < 4:
             continue
-        crop = depth[top:bottom, left:right]
+        review = None
+        if optical is not None and SCENE.get('gaussians') and not SCENE.get('waypoints'):
+            review = _review_visual_crop(settings, query, rgb, (left, top, right, bottom))
+            if not review['confirmed']:
+                rejected.append({'label': label, 'bbox': [left, top, right, bottom], **review})
+                continue
+        hollow = review and re.search(r'圆环|环形|中空|空心|镂空|\bhollow\b|\bring\b', review['caption'], re.I)
+        if optical is not None and not hollow:
+            # Filled objects benefit from trimming the box. For hollow objects the rim carries the depth.
+            trim_x, trim_y = (right-left)//5, (bottom-top)//5
+            crop_left, crop_top = left+trim_x, top+trim_y
+            crop = depth[crop_top:bottom-trim_y, crop_left:right-trim_x]
+        else:
+            crop_left, crop_top = left, top
+            crop = depth[top:bottom, left:right]
         valid_depth = np.isfinite(crop) & (crop >= .15) & (crop <= 18.0)
         values = crop[valid_depth]
         if values.size < 12:
@@ -795,8 +1002,8 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
         rows, columns = np.where(valid_depth & (crop <= near_limit))
         if len(rows) < 6:
             continue
-        pixel_x = float(np.median(columns + left))
-        pixel_y = float(np.median(rows + top))
+        pixel_x = float(np.median(columns + crop_left))
+        pixel_y = float(np.median(rows + crop_top))
         distance = float(np.median(crop[rows, columns]))
         optical_right = (pixel_x - cx) * distance / fx
         optical_down = (pixel_y - cy) * distance / fy
@@ -804,10 +1011,12 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
         map_x = camera_x + math.cos(yaw) * distance - math.sin(yaw) * robot_left
         map_y = camera_y + math.sin(yaw) * distance + math.cos(yaw) * robot_left
         map_z = camera_z - optical_down
+        if optical is not None:
+            map_x, map_y, map_z, _ = optical @ [optical_right, optical_down, distance, 1]
         if not all(math.isfinite(value) for value in (map_x, map_y, map_z)):
             continue
         accepted.append({
-            'label': label, 'confidence': confidence,
+            'label': label, 'confidence': confidence, 'crop_review': review,
             'position': [map_x, map_y, map_z],
             'bbox': [left, top, right, bottom],
             'pixel': [pixel_x, pixel_y], 'depth_m': distance,
@@ -842,6 +1051,10 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
         clip_image_embedding = None
         clip_indexed = False
 
+    if request.task_id:
+        with manager.lock:
+            if request.task_id != manager.active:
+                raise HTTPException(409, '任务已取消或被替换，丢弃迟到的视觉结果。')
     counts = {}
     for item in accepted:
         counts[item['label']] = counts.get(item['label'], 0) + 1
@@ -882,6 +1095,9 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
                     evidence={
                         'query': query,
                         'frame_timestamp': frame_timestamp,
+                        'frame_id': frame_id,
+                        'model': settings.model,
+                        'request_id': model_request_id,
                         'bbox': item['bbox'],
                         'pixel': item['pixel'],
                         'depth_m': item['depth_m'],
@@ -918,7 +1134,12 @@ def ground_scene_graph_target(request: SceneGroundingRequest):
     searched['ambiguous'] = len(fresh_matches) > 1
     searched['remembered_matches'] = remembered_matches
     searched['grounding'] = {
-        'frame_timestamp': frame_timestamp,
+        'frame_timestamp': frame_timestamp, 'frame_id': frame_id,
+        'frame_sha256': frame_sha256, 'frame_image': frame_image,
+        'robot_pose_map': robot_pose, 'model': settings.model,
+        'request_id': model_request_id,
+        'vlm_ms': vlm_ms, 'rejected_detections': rejected,
+        'detections': [{k: v for k, v in item.items() if k != 'clip_embedding'} for item in accepted],
         'detections_projected': len(registered),
         'registered_objects': registered,
         'memory_persisted': bool(SCENE_GRAPH.memory_path),
@@ -946,7 +1167,8 @@ def semantic_navigation(request: SemanticNavigation):
         raise HTTPException(409, '机器人正在执行其他导航目标。')
     pose = state.get('world_pose') or state.get('pose') or {}
     try:
-        resolved = SCENE_GRAPH.resolve_nav_goal(request.object_id, [pose['x'], pose['y']])
+        observed = read_json(TELEMETRY / 'map.json', {}) if state.get('geometry_mode') == 'online_unknown' else None
+        resolved = SCENE_GRAPH.resolve_nav_goal(request.object_id, [pose['x'], pose['y']], observed_map=observed)
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(422, str(exc))
     TELEMETRY.mkdir(parents=True, exist_ok=True)

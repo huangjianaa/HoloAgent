@@ -38,7 +38,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def do_GET(self):
         self.server.seen.append(self.path)
-        payloads={'/health':{'status':'ok'},'/api/sim/state':{'connected':True,'nav_ready':self.server.ready},'/api/agent/config':{'configured':False},'/api/agent/tasks':[]}
+        payloads={'/health':{'status':'ok'},'/api/sim/state':{'connected':True,'nav_ready':self.server.ready,'camera':{'connected':self.server.camera_ready}},'/api/agent/config':{'configured':False},'/api/agent/tasks':[]}
         payload=json.dumps(payloads.get(self.path,{})).encode()
         self.send_response(200);self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(payload)
     def do_POST(self):
@@ -65,9 +65,10 @@ class ManagementCliTests(unittest.TestCase):
         (self.root/'sim').mkdir();(self.root/'bin').mkdir()
         shutil.copy(ROOT/'holoagent.sh',self.root/'holoagent.sh')
         shutil.copy(ROOT/'sim/run_agentic.sh',self.root/'sim/run_agentic.sh')
+        shutil.copy(ROOT/'sim/gsplat_container.sh',self.root/'sim/gsplat_container.sh')
         docker=self.root/'bin/docker';docker.write_text(FAKE_DOCKER);docker.chmod(0o755)
         self.env={**os.environ,'PATH':str(self.root/'bin')+':'+os.environ['PATH'],'FAKE_DOCKER_DIR':str(self.root),'ROS_DOMAIN_ID':'42','CONTROL_CENTER_PORT':str(self.server.server_port),'ROBOT_BRIDGE_PORT':str(self.server.server_port),'HOLOAGENT_START_TIMEOUT':'1'}
-        self.server.ready=True;self.server.seen=[]
+        self.server.ready=True;self.server.camera_ready=True;self.server.seen=[]
     def run_cli(self,*args,input=None,**env):
         return subprocess.run(['bash',str(self.root/'holoagent.sh'),*args],cwd='/tmp',env={**self.env,**env},input=input,capture_output=True,text=True,timeout=15)
     def calls(self):
@@ -80,6 +81,10 @@ class ManagementCliTests(unittest.TestCase):
         self.assertEqual(len(runs),1);self.assertIn('--detach',runs[0])
         self.assertIn('HoloAgent 已就绪',first.stdout)
         self.assertIn('不会重复创建',second.stdout)
+    def test_start_waits_for_registered_camera(self):
+        self.server.camera_ready = False
+        self.assertNotEqual(self.run_cli('start').returncode, 0)
+
     def test_status_uses_existing_container_ports(self):
         self.assertEqual(self.run_cli('start').returncode,0)
         result=self.run_cli('status',CONTROL_CENTER_PORT='1',ROBOT_BRIDGE_PORT='2')
@@ -93,6 +98,18 @@ class ManagementCliTests(unittest.TestCase):
         self.assertIn('saved simulation log',(self.root/'sim/runtime/42/container.log').read_text())
         self.assertEqual(self.run_cli('stop').returncode,0)
         result=self.run_cli('logs');self.assertIn('saved simulation log',result.stdout)
+    def test_stop_reuses_read_only_lock_and_replaces_saved_log(self):
+        self.assertEqual(self.run_cli('start').returncode, 0)
+        runtime = self.root / 'sim/runtime/42'
+        lock = runtime / '.control.lock'
+        lock.chmod(0o444)
+        log = runtime / 'container.log'
+        log.write_text('previous log')
+        log.chmod(0o444)
+        result = self.run_cli('stop')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('saved simulation log', log.read_text())
+
     def test_restart_stops_before_second_start(self):
         self.run_cli('start');result=self.run_cli('restart')
         self.assertEqual(result.returncode,0,result.stderr)

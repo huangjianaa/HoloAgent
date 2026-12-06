@@ -14,7 +14,7 @@ FX = WIDTH / (2.0 * math.tan(HORIZONTAL_FOV / 2.0))
 FY = FX
 CX = (WIDTH - 1) / 2.0
 CY = (HEIGHT - 1) / 2.0
-CAMERA_OFFSET = (.069, -.047, .117)
+CAMERA_OFFSET = (.069, -.047, .52)
 
 
 def load_preview(path: str | Path):

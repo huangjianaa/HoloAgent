@@ -132,6 +132,81 @@ class ExplorationWorkerTests(unittest.TestCase):
             self.assertEqual(runner.monitor['events'][-1]['event_type'],
                              'scene_memory_user_correction_recorded')
 
+    def test_approach_observations_require_new_pixels_of_the_same_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self.make_runner(Path(tmp))
+            original = {'object_id': 'frame', 'name': '圆形框', 'category': '圆形框',
+                        'source': 'virtual_rgbd_vlm', 'center_map': [4., -2., 1.]}
+            other = {**original, 'object_id': 'clock', 'center_map': [0., 4., 1.]}
+
+            def result(timestamp, image_hash, match):
+                return {'grounding': {'frame_timestamp': timestamp, 'frame_id': f'episode:{timestamp}',
+                                      'frame_sha256': image_hash}, 'matches': [match]}
+
+            first = result(10, 'original', original)
+            duplicate = result(11, 'original', original)
+            substitute = result(12, 'other', other)
+            fresh = result(12, 'new', {**original, 'latest_center_map': [4.2, -2.1, 1.]})
+            with patch.object(runner, '_request_visual_grounding', side_effect=[
+                    (duplicate, None), (substitute, None)]) as ground:
+                self.assertEqual(len(runner._observe_approach_target('导航到圆形框', original, first)), 1)
+            self.assertEqual([call.kwargs['min_frame_timestamp'] for call in ground.call_args_list], [10, 11])
+            with patch.object(runner, '_request_visual_grounding', side_effect=[
+                    (duplicate, None), (fresh, None)]):
+                observations = runner._observe_approach_target('导航到圆形框', original, first)
+            self.assertEqual([item['frame_sha256'] for item in observations], ['original', 'new'])
+
+    def test_unseen_at_arrival_can_use_pre_navigation_frames_and_measured_pose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self.make_runner(Path(tmp))
+            runner.object_goals = True
+            now = time.time()
+            target = 'scene_object__frame'
+            expected = {'object_id': 'frame', 'name': '圆形框', 'category': '圆形框',
+                        'center_map': [4., -2., 1.]}
+            substitute = {**expected, 'object_id': 'clock', 'center_map': [0., 4., 1.]}
+            runner.navigation_started = now - 2
+            runner.semantic_nav_goal = {'target_id': target, 'object_center_map': [4., -2., 1.],
+                                        'navigation_goal_map': [5.8, -2., 3.14], 'staging': False}
+            runner.approach_observations = [{'center_map': [4., -2., 1.]}, {'center_map': [4.1, -2., 1.]}]
+            state = {'world_pose': {'x': 5.9, 'y': -2.}, 'world_pose_updated_at': now,
+                     'last_result': {'target': target, 'status': 4, 'timestamp': now}}
+            result = {'matches': [substitute], 'grounding': {'robot_pose_map': [5.9, -2., 0., 3.14]}}
+            with patch.object(runner, '_read_camera_state', return_value={'timestamp': now + 1}), patch.object(
+                    runner, '_request_visual_grounding', return_value=(result, None)), patch.object(
+                    runner, '_scan_additional_views') as scan, patch.object(runner, '_record_semantic_verification') as memory:
+                self.assertTrue(runner._verify_semantic_arrival(target, expected, state))
+                scan.assert_not_called()
+                memory.assert_not_called()
+            self.assertEqual(runner.semantic_verification['object_id'], 'frame')
+            self.assertEqual(runner.monitor['events'][-1]['event_type'], 'semantic_arrival_position_confirmed')
+            self.assertIsNone(runner._approach_position_evidence(target, {**state, 'world_pose': {'x': 8., 'y': -2.}}))
+            self.assertIsNone(runner._approach_position_evidence(target, {**state, 'last_result': {**state['last_result'], 'status': 6}}))
+            self.assertIsNone(runner._approach_position_evidence(target, {**state, 'world_pose_updated_at': now - 4}))
+
+    def test_inconclusive_arrival_stops_without_selecting_another_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self.make_runner(Path(tmp))
+            runner.plan_path = Path(tmp) / 'plan.yaml'
+            original = {'object_id': 'frame', 'name': '圆形框', 'target_id': 'scene_object__frame',
+                        'center_map': [4., -2., 1.]}
+            other = {**original, 'object_id': 'clock', 'target_id': 'scene_object__clock'}
+
+            def execute(_):
+                runner.semantic_verification = {'verified': False, 'reason': '到点但缺少复核证据'}
+                return False
+
+            with patch.object(runner, '_request_visual_grounding', side_effect=[
+                    ({'matches': [original]}, None), ({'matches': [other]}, None)]) as ground, patch.object(
+                    runner, '_request_fast_retrieval'), patch.object(runner, '_observe_approach_target', return_value=[]), patch.object(
+                    runner, '_validate_and_normalize_dag', side_effect=lambda dag: dag), patch.object(
+                    runner, '_write_yaml'), patch.object(runner, 'virtual_validate', create=True, return_value=True), patch.object(
+                    runner, 'execute', create=True, side_effect=execute):
+                with self.assertRaisesRegex(RuntimeError, '到点但缺少复核证据'):
+                    runner._run_object_goal('导航到圆形框')
+            ground.assert_called_once()
+            self.assertEqual(set(runner.semantic_by_target), {'scene_object__frame'})
+
     def test_worker_loads_persistent_hmsg_before_planning(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

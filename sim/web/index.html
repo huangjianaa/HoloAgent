@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HoloAgent · 导航工作台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/assets/style.css"><script type="importmap">{"imports":{"three":"/assets/vendor/three.module.min.js"}}</script><script src="/assets/app.js" defer></script><script type="module" src="/assets/scene3d.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HoloAgent · 导航工作台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/assets/style.css"><script type="importmap">{"imports":{"three":"/assets/vendor/three.module.min.js","three/addons/":"/assets/vendor/addons/"}}</script><script src="/assets/app.js" defer></script><script type="module" src="/assets/scene3d.js"></script></head>
 <body>
 <aside class="sidebar">
   <a class="brand" href="/" aria-label="HoloAgent 首页"><span class="brand-icon">H</span><span>HoloAgent<small>AGENTIC NAVIGATION</small></span></a>
@@ -17,25 +17,27 @@
   <div class="workspace-grid">
     <section class="map-panel panel"><div class="panel-heading"><div><span class="overline" id="scene-overline">PLY SCAN / LIVE 3D</span><h2 id="scene-name">扫描场景仿真</h2></div><span class="live-label" id="map-status">等待定位</span></div>
       <div class="scene-wrap" id="scene-wrap">
-        <canvas id="scene" aria-label="可交互的三维扫描场景，拖动旋转、滚轮缩放、点击目的地填入指令" role="img"></canvas>
+        <canvas id="scene" aria-label="可交互的三维扫描场景，拖动旋转、滚轮缩放" role="img"></canvas>
         <div class="scene-top"><span id="scene-connection">○ 等待仿真数据</span><span id="scene-size">PLY SCAN</span></div>
         <div id="scene-loading" class="scene-message">正在构建三维场景…</div><div id="scene-error" class="scene-message" role="alert" hidden></div>
-        <div id="camera-overlay" class="camera-overlay" hidden><img id="ply-camera-image" alt="机器人视角下的 PLY 扫描 RGB 画面"><span id="camera-label">等待相机帧</span></div>
-        <div class="view-controls" aria-label="相机视角"><button data-view="overview" class="active">总览</button><button data-view="top">俯视</button><button data-view="follow">跟随</button><button id="scene-fullscreen" aria-label="切换全屏">⛶</button></div>
-        <div class="scene-bottom"><div><span class="telemetry-label">ROBOT 11</span><b id="telemetry-speed">— m/s</b><small id="pose-label">等待定位</small></div><label><input id="show-scan" type="checkbox"> 激光雷达</label><button id="camera-toggle" class="camera-toggle" type="button" aria-pressed="false">相机画面</button></div>
+        <div id="camera-overlay" class="robot-view" hidden>
+          <figure><img id="ply-camera-image" alt="机器人实时 RGB"><figcaption id="camera-label">等待相机帧</figcaption></figure>
+          <figure><img id="ply-depth-image" alt="同帧光轴深度"><figcaption id="depth-label">深度 · 毫米 · 黑色为无效</figcaption></figure>
+        </div>
+        <canvas id="geometry-map" aria-label="导航占据地图和实时路径" hidden></canvas>
+        <div class="view-controls" aria-label="场景视图"><button data-view="rgb" class="active">RGB Scene</button><button data-view="points">Point Cloud Debug</button><button data-view="robot">Robot View</button><button data-view="map">导航地图</button><button id="scene-reset" aria-label="重置自由视角" title="重置自由视角">↺</button><button id="scene-fullscreen" aria-label="切换全屏">⛶</button></div>
+        <div class="scene-bottom"><div><span class="telemetry-label">ROBOT 11</span><b id="telemetry-speed">— m/s</b><small id="pose-label">等待定位</small></div><label><input id="show-scan" type="checkbox"> 激光雷达</label></div>
       </div>
-      <div id="waypoints" class="waypoints" aria-label="将点位加入指令"></div>
-      <div class="map-footer">拖动旋转 · 右键平移 · 滚轮缩放 · 点击区域填入指令 <span>金色线为 Nav2 路径</span></div>
+      <div class="map-footer">拖动旋转 · 右键平移 · 滚轮缩放 <span><b id="map-prior"></b> · 绿线为轨迹，金线为规划</span></div>
     </section>
     <section class="task-panel panel"><div class="panel-heading"><div><span class="overline">AGENT ACTIVITY</span><h2>执行进度</h2></div><span id="task-status" class="badge">待命</span></div>
       <div id="task-empty" class="task-empty"><div class="orbit">✧</div><h3>准备好接收你的指令</h3><p>描述你想去哪里，Agent 将规划步骤，<br>逐步执行并等待到点反馈。</p></div>
-      <div id="task-detail" hidden><p id="task-instruction"></p><section id="clarification-panel" class="clarification-panel" hidden><p id="clarification-prompt"></p><form id="clarification-form"><label class="sr-only" for="clarification-answer">补充说明</label><input id="clarification-answer" maxlength="1000" placeholder="补充目标或区域点位" required><button id="clarification-send" class="primary" type="submit">回复 Agent</button></form></section><div id="steps" class="steps"></div><p id="task-result" role="status"></p><details><summary>执行记录</summary><div id="events" class="events"></div></details></div>
-      <div class="task-footer"><span>完成状态以导航反馈为准</span><button id="stop" class="stop">■ 停止任务</button></div>
+      <div id="task-detail" hidden><p id="task-instruction"></p><section id="clarification-panel" class="clarification-panel" hidden><p id="clarification-prompt"></p><form id="clarification-form"><label class="sr-only" for="clarification-answer">补充说明</label><input id="clarification-answer" maxlength="1000" placeholder="补充目标特征" required><button id="clarification-send" class="primary" type="submit">回复 Agent</button></form></section><div id="steps" class="steps"></div><p id="task-result" role="status"></p><details id="evidence" hidden><summary>视觉证据</summary><div id="evidence-image"></div><p id="evidence-info" class="muted"></p></details><details><summary>执行记录</summary><div id="events" class="events"></div></details></div>
+      <div class="task-footer"><span>到达后复核目标</span><button id="stop" class="stop">■ 停止任务</button></div>
     </section>
   </div>
   <section class="composer panel"><div class="composer-title"><span class="spark">✧</span><strong>告诉 Agent，你想做什么？</strong><span>自然语言指令</span></div>
-    <div class="examples"><button data-instruction="先去区域 1，再去区域 4">区域 1 → 区域 4 <span>↗</span></button><button data-instruction="去区域 2，到了以后挥手打招呼">去区域 2 打招呼 <span>↗</span></button><button data-instruction="找到扫描场景中的盆栽">检索扫描物体 <span>⌖</span></button></div>
-    <form id="instruction-form"><label class="sr-only" for="instruction">导航指令</label><textarea id="instruction" maxlength="2000" rows="2" placeholder="例如：先去区域 2，再回到区域 1；或查找扫描场景中的某个物体。"></textarea><div class="composer-bottom"><span id="composer-hint">正在读取扫描场景…</span><button id="send" type="submit" class="primary">发送指令 <span>↑</span></button></div></form>
+    <form id="instruction-form"><label class="sr-only" for="instruction">导航指令</label><textarea id="instruction" maxlength="2000" rows="2" placeholder="例如：导航到黑色假山"></textarea><div class="composer-bottom"><span id="composer-hint">正在读取扫描场景…</span><button id="send" type="submit" class="primary">发送指令 <span>↑</span></button></div></form>
   </section><footer class="page-footer">HoloAgent <span>自然语言规划 · 导航执行 · 到点反馈</span><span id="updated">等待更新</span></footer>
 </main>
 <dialog id="settings"><form id="settings-form"><div class="dialog-heading"><div><span class="overline">MODEL CONNECTION</span><h2>连接你的模型</h2></div><button id="settings-close" type="button" class="icon-button" aria-label="关闭设置">×</button></div><p class="muted">Agent 使用模型将自然语言转换为可执行的导航计划。</p><label for="provider">服务提供方</label><select id="provider"><option value="openai">OpenAI / 兼容接口</option><option value="azure">Azure OpenAI</option></select><label for="base-url">服务地址</label><input id="base-url" type="url" placeholder="https://api.openai.com/v1（留空使用默认）"><label for="model">模型名称 / Azure 部署名</label><input id="model" value="gpt-4o" required maxlength="200"><label for="api-key">API Key</label><input id="api-key" type="password" autocomplete="off" placeholder="输入 API Key"><div id="version-field" hidden><label for="api-version">Azure API Version</label><input id="api-version" value="2024-02-15-preview"></div><p class="privacy">密钥仅保存在服务内存中，不写入浏览器或任务记录；重启服务后需重新填写，或通过环境变量配置。</p><p id="settings-error" class="error-text" role="alert"></p><button class="primary" type="submit">保存设置</button></form></dialog>

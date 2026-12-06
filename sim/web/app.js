@@ -16,6 +16,8 @@ eventLabels.semantic_navigation_trigger_failed = '目标导航失败';
 eventLabels.semantic_goal_resolved = '目标转换为可达坐标';
 eventLabels.model_api_fallback = '已切换到 Chat Completions 接口';
 eventLabels.semantic_arrival_verified = '新视角已复核同一目标';
+eventLabels.semantic_target_confirmed_before_navigation = '出发前多帧定位一致';
+eventLabels.semantic_arrival_position_confirmed = '已按多帧定位和到点反馈确认';
 eventLabels.semantic_arrival_verification_failed = '到达后目标复核失败';
 eventLabels.scene_memory_object_verified = '场景记忆已复核目标';
 eventLabels.scene_memory_object_not_found = '场景记忆记录上次位置未找到';
@@ -34,9 +36,10 @@ eventLabels.active_exploration_goal_cancelled = '超时探索目标已取消';
 eventLabels.active_exploration_grounding_retry = '新视角检索失败，正在重试';
 eventLabels.active_exploration_target_found = '在新视角检出目标';
 eventLabels.active_exploration_finished = '信息增益探索结束';
+eventLabels.historical_visual_review = '复核历史候选';
+eventLabels.approach_staging_reached = '到达中间观察点';
 let tasks = [], selectedId = null, config = null, sceneDefinition = null, state = {}, submitting = false, stopping = false, clarificationReplying = false;
-let taskRenderKey = '', cameraTimestamp = 0, cameraEnabled = false;
-const destinationNames = {};
+let taskRenderKey = '', cameraTimestamp = 0, viewMode = 'rgb', occupancy, mapRefresh = 0;
 async function api(path, options = {}) {
   const response = await fetch(path, {...options, headers:{'Content-Type':'application/json',...options.headers}, signal:AbortSignal.timeout(12000)});
   const data = await response.json();
@@ -46,17 +49,16 @@ async function api(path, options = {}) {
 function notice(message) {$('notice').textContent=message;$('notice').hidden=!message;}
 function node(tag, text, cls) {const el=document.createElement(tag); if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el;}
 function badge(id,text,type='') {$(id).textContent=text;$(id).className='badge '+type;}
-function fillInstruction(text) {$('instruction').value=text;$('instruction').focus();}
 function activeTask() {return tasks.some(t=>t.state==='active');}
 function renderControls() {
-  $('send').disabled=submitting||stopping||activeTask()||!config?.configured||!state.connected||!state.nav_ready;
+  $('send').disabled=submitting||stopping||activeTask()||!config?.configured||!state.connected||!state.nav_ready||!state.camera?.connected;
   const sendText=submitting?'正在提交…':activeTask()?'任务执行中':'发送指令 ↑';
   if($('send').textContent!==sendText)$('send').textContent=sendText;
   $('stop').disabled=stopping||(!activeTask()&&!state.target);
   $('stop').textContent=stopping?'正在停止…':'■ 停止任务';
-  $('composer-hint').textContent= !config?.configured?'请先连接模型，配置完成后即可发送指令':activeTask()?'当前任务执行中，可停止后发送新指令':sceneDefinition?'支持导航到扫描区域；可用图像模型尝试检索可见物体，扫描派生相机不是物理传感器；挥手等动作仅模拟完成':'正在读取扫描场景…';
+  $('composer-hint').textContent= !config?.configured?'请先连接模型，配置完成后即可发送指令':activeTask()?'当前任务执行中，可停止后发送新指令':sceneDefinition?'从机器人视角定位目标，结合到点反馈确认结果':'正在读取扫描场景…';
 }
-function targetLabel(n) {if(n.retrieved_object)return '前往'+(n.retrieved_object.room_name?n.retrieved_object.room_name+'的':'')+n.retrieved_object.name+'（场景图）';return n.skill==='navigation'?(n.target.startsWith('scene_object__')?'前往场景图目标':'前往'+(destinationNames[n.target]||'点位 '+n.target.slice(-1))):(armLabels[n.target]||n.target)+'（模拟）';}
+function targetLabel(n) {if(n.retrieved_object)return '前往'+n.retrieved_object.name;return n.skill==='navigation'?(n.target.startsWith('scene_object__')?'前往场景图目标':'前往'+n.target):(armLabels[n.target]||n.target)+'（模拟）';}
 function renderTasks() {
   if(!selectedId&&tasks.length)selectedId=tasks.find(t=>t.state==='active')?.id||tasks[0].id;
   const key=JSON.stringify(tasks)+selectedId+clarificationReplying;if(key===taskRenderKey)return;taskRenderKey=key;
@@ -78,27 +80,94 @@ function renderTasks() {
   if(!progress.nodes?.length)steps.append(node('p',task.state==='active'?'Agent 正在理解指令并规划任务步骤…':'未生成可执行步骤。','muted'));
   (progress.nodes||[]).forEach((n,i)=>{let status=n.status||'pending';if(task.state!=='active'&&status==='running')status=task.state==='completed'?'passed':'interrupted';const row=node('div',undefined,'step '+status);row.append(node('span',status==='passed'?'✓':String(i+1).padStart(2,'0'),'step-number'));const body=node('div');const retrieved=n.retrieved_object;const confidence=retrieved?.source==='virtual_rgbd_vlm'&&Number.isFinite(retrieved.confidence)?` · VLM ${(retrieved.confidence*100).toFixed(0)}%`:retrieved?.retrieval_method==='clip_fast_match'?` · CLIP ${Number(retrieved.clip_similarity||0).toFixed(2)} 历史候选，待到达后复核`:retrieved?.source==='persistent_hmsg_memory'?` · 历史候选 ${retrieved.observation_count||0} 次观测，待到达后复核`:'';body.append(node('p',targetLabel(n),'step-title'),node('div',(labels[status]||status)+(n.duration_sec!==undefined?' · '+n.duration_sec.toFixed(1)+' 秒':'')+(retrieved?' · '+retrieved.center_map.slice(0,2).map(v=>v.toFixed(2)+'m').join(', ')+confidence:''),'step-note'));row.append(body);steps.append(row);});
   const targetVerified=(progress.events||[]).some(e=>e.event_type==='semantic_arrival_verified');
-  $('task-result').textContent=task.error||(task.state==='completed'?(targetVerified?'所有步骤已完成，目标已由到达后的新视角复核。':'所有步骤已完成，导航已收到到点反馈。'):task.state==='cancelled'?'任务已中止，已发送导航停止请求。':progress.validation_conclusion==='pending'?'':progress.validation_conclusion||'');
+  const positionConfirmed=(progress.events||[]).some(e=>e.event_type==='semantic_arrival_position_confirmed');
+  const arrivalResult=targetVerified?'目标已由到达后的新视角复核。':positionConfirmed?'出发前多帧定位一致，导航已到达目标接近点。':'所有步骤已完成，导航已收到到点反馈。';
+  $('task-result').textContent=task.error||(task.state==='completed'?arrivalResult:task.state==='cancelled'?'任务已中止，已发送导航停止请求。':progress.validation_conclusion==='pending'?'':progress.validation_conclusion||'');
+  const frames=(progress.events||[]).filter(event => event.event_type==='visual_grounding_completed' && event.payload?.frame_sha256);
+  const latest=frames.at(-1)?.payload;
+  $('evidence').hidden=!latest;
+  if (latest && $('evidence-image').dataset.frame!==latest.frame_sha256) {
+    const box=$('evidence-image');
+    const rgb=node('img');
+    rgb.src='/api/scene-graph/evidence/'+latest.frame_sha256;
+    rgb.alt='已提交给视觉模型的机器人 RGB 帧';
+    box.replaceChildren(rgb);
+    box.dataset.frame=latest.frame_sha256;
+    for (const detection of latest.detections||[]) {
+      const [x1,y1,x2,y2]=detection.bbox;
+      const marker=node('div',undefined,'detection-box');
+      Object.assign(marker.style,{left:x1/6.4+'%',top:y1/4.8+'%',width:(x2-x1)/6.4+'%',height:(y2-y1)/4.8+'%'});
+      marker.append(node('span',`${detection.label} ${Math.round(detection.confidence*100)}%`));
+      box.append(marker);
+    }
+    $('evidence-info').textContent=`${latest.model||''} · ${latest.frame_id||'历史帧'} · ${latest.vlm_ms||0} ms`;
+  }
   const events=$('events');events.replaceChildren();(progress.events||[]).slice(-40).reverse().forEach(e=>{const payload=e.payload||{};const evidence=payload.name?` · ${payload.name}`:payload.matches?.length?` · ${payload.matches.join('、')}`:'';const candidates=payload.object_candidates?.length?` · ${payload.object_candidates.map(item=>`${item.object_id} ${Number(item.score||0).toFixed(2)}`).join('、')}`:'';const regions=payload.view_candidates?.length?` · 区域 ${payload.view_candidates.map(item=>item.region||'未知').join('、')}`:'';const views=payload.views_checked?` · ${payload.views_checked} 个视角`:'';events.append(node('div',new Date(e.timestamp).toLocaleTimeString('zh-CN')+' · '+(eventLabels[e.event_type]||e.event_type)+(payload.target?' · '+payload.target:'')+evidence+candidates+regions+views+(payload.reason?' · '+payload.reason:'')+(payload.conclusion?' · '+payload.conclusion:'')));});
 }
 function drawMap() {window.holoView?.update(state);}
-window.addEventListener('holo-waypoint',e=>fillInstruction('去'+(e.detail.name||destinationNames[e.detail.id]||'点位')));
+window.addEventListener('holo-view', async e => {
+  viewMode = e.detail;
+  if (viewMode === 'map' && !occupancy) {
+    try { occupancy = await api('/api/sim/map'); }
+    catch (error) { notice(error.message); }
+  }
+  renderState(false);
+});
+function drawOccupancy() {
+  const canvas = $('geometry-map');
+  if (!occupancy || canvas.hidden) return;
+  const {width, height, data, origin, resolution} = occupancy;
+  canvas.width = width; canvas.height = height;
+  const ctx = canvas.getContext('2d'), pixels = ctx.createImageData(width,height);
+  for (let i=0; i<data.length; i++) {
+    const value=data[i], offset=4*((height-1-Math.floor(i/width))*width+i%width);
+    const shade=value<0?100:value>50?28:228;
+    pixels.data.set([shade,shade,shade,255],offset);
+  }
+  ctx.putImageData(pixels,0,0);
+  const x = value => (value-origin.x)/resolution;
+  const y = value => height-(value-origin.y)/resolution;
+  if (state.path?.length) {
+    ctx.beginPath();ctx.strokeStyle='#d89a27';ctx.lineWidth=2;
+    state.path.forEach(([px,py],i) => i?ctx.lineTo(x(px),y(py)):ctx.moveTo(x(px),y(py)));
+    ctx.stroke();
+  }
+  if (state.world_pose) {
+    ctx.beginPath();ctx.fillStyle='#137c71';
+    ctx.arc(x(state.world_pose.x),y(state.world_pose.y),3,0,2*Math.PI);ctx.fill();
+  }
+}
 window.addEventListener('holo-state',e=>{state=e.detail;renderState(false);renderControls();});
 function renderState(redraw=true) {
   badge('connection',state.connected?(state.nav_ready?'导航已就绪':'正在初始化'):'仿真未连接',state.connected&&state.nav_ready?'good':'');
   const semanticArrived=state.semantic_target&&state.last_result?.target?.startsWith('scene_object__')&&state.last_result.status===4;
-  $('map-status').textContent=state.connected?(state.semantic_target&&state.target?'正在前往'+state.semantic_target.name:semanticArrived?'已到达'+state.semantic_target.name:state.target?'前往'+(destinationNames[state.target]||state.target):state.pose?'已定位':'等待定位'):'等待连接';
+  $('map-status').textContent=state.connected?(state.semantic_target&&state.target?'正在前往'+(state.semantic_target.object_name||state.semantic_target.name||'视觉目标'):semanticArrived?'已到达'+(state.semantic_target.object_name||state.semantic_target.name||'视觉目标'):state.target?'前往'+state.target:state.pose?'已定位':'等待定位'):'等待连接';
   const p=state.world_pose;
   $('pose-label').textContent=state.connected&&p?`X ${p.x.toFixed(2)} m · Y ${p.y.toFixed(2)} m`:'定位数据不可用';
   const camera=state.camera||{};
-  $('camera-overlay').hidden=!cameraEnabled||!camera.connected;
-  $('camera-toggle').classList.toggle('active',cameraEnabled);
-  $('camera-toggle').setAttribute('aria-pressed',String(cameraEnabled));
-  if(cameraEnabled&&camera.connected&&Number(camera.timestamp)!==cameraTimestamp){
+  $('camera-overlay').hidden=viewMode!=='robot';
+  $('geometry-map').hidden=viewMode!=='map';
+  const depthAvailable = Boolean(camera.depth_mode);
+  $('ply-depth-image').hidden = !depthAvailable;
+  if(viewMode==='robot'&&camera.connected&&Number(camera.timestamp)!==cameraTimestamp){
     cameraTimestamp=Number(camera.timestamp);
-    $('ply-camera-image').src=`/api/sim/camera?t=${encodeURIComponent(cameraTimestamp)}`;
+    const frame=encodeURIComponent(camera.episode_id ? camera.frame_id : camera.timestamp);
+    $('ply-camera-image').src=`/api/sim/camera?t=${frame}`;
+    if (depthAvailable) $('ply-depth-image').src=`/api/sim/camera/depth?t=${frame}`;
   }
-  $('camera-label').textContent=camera.connected?`PLY 虚拟相机 · ${(camera.visible_points||0).toLocaleString()} 个可见点`:'等待相机帧';
+  const renderer = camera.renderer==='gsplat_cuda' ? 'CUDA 3DGS' : camera.renderer==='cpu' ? 'CPU 3DGS' : '';
+  $('camera-label').textContent=camera.connected
+    ? ['机器人 RGB', renderer, camera.pose_version ? `帧 ${camera.pose_version}` : ''].filter(Boolean).join(' · ')
+    : '等待相机帧';
+  $('depth-label').textContent=!camera.connected ? '等待深度' : depthAvailable
+    ? `光轴深度 · 有效 ${Math.round((camera.valid_depth_fraction||0)*100)}%`
+    : '当前服务未发布深度图';
+  if (viewMode==='map' && state.geometry_mode==='online_unknown' && Date.now()-mapRefresh>900) {
+    mapRefresh=Date.now();
+    api('/api/sim/map').then(map=>{occupancy=map;drawOccupancy();}).catch(()=>{});
+  }
+  $('map-prior').textContent=state.geometry_mode==='online_unknown'?'在线未知地图':'预建几何地图';
+  drawOccupancy();
   $('updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN');if(redraw)drawMap();
 }
 async function loadConfig() {
@@ -112,22 +181,6 @@ async function loadScene() {
   $('scene-name').textContent=sceneDefinition.name||'扫描场景仿真';
   $('scene-overline').textContent=`${sceneDefinition.point_cloud?.source||'PLY SCAN'} / LIVE 3D`;
   $('scene-size').textContent=`${(bounds[2]-bounds[0]).toFixed(1)} × ${(bounds[3]-bounds[1]).toFixed(1)} m · MAP FRAME`;
-  const list=$('waypoints');list.replaceChildren();
-  const points=Object.entries(sceneDefinition.waypoints||{});
-  points.forEach(([id,waypoint],index)=>{
-    destinationNames[id]=waypoint.name;
-    const button=node('button');button.dataset.waypoint=id;button.onclick=()=>fillInstruction('去'+waypoint.name);
-    button.append(node('b',String(index+1).padStart(2,'0')),document.createTextNode(' '+waypoint.name+' '),node('span','↗'));
-    list.append(button);
-  });
-  document.querySelectorAll('[data-instruction]').forEach((button,index)=>{
-    if(index===0&&points.length>=2)button.dataset.instruction=`先去${points[0][1].name}，再去${points[1][1].name}`;
-    if(index===1&&points.length>=2)button.dataset.instruction=`去${points[1][1].name}，到了以后挥手打招呼`;
-    if(index<2&&points.length>=2){
-      const label=index===0?`${points[0][1].name} → ${points[1][1].name}`:`去${points[1][1].name}打招呼`;
-      button.replaceChildren(document.createTextNode(label+' '),node('span','↗'));
-    }
-  });
   taskRenderKey='';renderTasks();
   renderControls();
 }
@@ -139,8 +192,6 @@ async function poll() {
 $('instruction-form').onsubmit=async event=>{event.preventDefault();const instruction=$('instruction').value.trim();if(!instruction||$('send').disabled)return;submitting=true;renderControls();try{const task=await api('/api/agent/tasks',{method:'POST',body:JSON.stringify({instruction})});selectedId=task.id;tasks.unshift({...task,status:'planning'});$('instruction').value='';notice('');renderTasks();}catch(error){notice(error.message);}finally{submitting=false;renderControls();}};
 $('instruction').addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key==='Enter')$('instruction-form').requestSubmit();});
 $('stop').onclick=async()=>{stopping=true;renderControls();try{const result=await api('/api/agent/stop',{method:'POST'});notice(result.message);tasks=await api('/api/agent/tasks');renderTasks();}catch(error){notice(error.message);}finally{stopping=false;renderControls();}};
-$('camera-toggle').onclick=()=>{cameraEnabled=!cameraEnabled;renderState(false);};
-for(const button of document.querySelectorAll('[data-instruction]'))button.onclick=()=>fillInstruction(button.dataset.instruction);
 $('clarification-form').onsubmit=async event=>{event.preventDefault();const task=tasks.find(item=>item.id===selectedId);const clarification=task?.progress?.clarification;const answer=$('clarification-answer').value.trim();if(!task||!clarification?.request_id||!answer||clarificationReplying)return;clarificationReplying=true;renderTasks();try{const response=await api(`/api/agent/tasks/${task.id}/clarification`,{method:'POST',body:JSON.stringify({request_id:clarification.request_id,answer})});$('clarification-answer').value='';notice(response.message);tasks=await api('/api/agent/tasks');renderTasks();}catch(error){notice(error.message);}finally{clarificationReplying=false;renderTasks();}};
 $('settings-open').onclick=async()=>{try{await loadConfig();$('provider').value=config.provider;$('model').value=config.model;$('base-url').value=config.base_url;$('api-version').value=config.api_version;$('api-key').value='';$('api-key').placeholder=config.configured?'已配置，留空保留现有密钥':'输入 API Key';$('settings-error').textContent='';$('provider').dispatchEvent(new Event('change'));$('settings').showModal();}catch(e){notice(e.message);}};
 $('provider').onchange=()=>{$('version-field').hidden=$('provider').value!=='azure';$('base-url').placeholder=$('provider').value==='azure'?'https://你的资源.openai.azure.com':'https://api.openai.com/v1（留空使用默认）';};

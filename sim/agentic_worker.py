@@ -16,6 +16,9 @@ from scene import SCENE
 from hmsg_scene_graph import HMSGSceneGraph, SEMANTIC_TARGET_PREFIX
 from agent_memory import recent_episodes
 
+OBJECT_POSITION_TOLERANCE_M = .45
+MAX_ARRIVAL_TARGET_DISTANCE_M = 2.35
+
 try:
     CLIP_FAST_MATCH_MIN_SCORE = float(os.getenv('CLIP_FAST_MATCH_MIN_SCORE', '0.20'))
 except ValueError:
@@ -72,6 +75,9 @@ def main():
                 self.scene_graph = HMSGSceneGraph(
                     SCENE, memory_path=runtime_root / 'memory' / 'hmsg.json')
                 self.recent_task_memory = recent_episodes(runtime_root, limit=4)
+                self.object_goals = bool(SCENE.get('gaussians')) and not SCENE.get('waypoints')
+                if self.object_goals:
+                    self.supported_navigation_targets.clear()
                 self.semantic_result = None
                 self.semantic_by_target = {}
                 self.semantic_intent = False
@@ -83,6 +89,8 @@ def main():
                 self.scene_waypoint = None
                 self.clarification_path = Path(self.output_root) / 'clarification.json'
                 self.recovery_context = None
+                self.approach_observations = []
+                self.semantic_nav_goal = None
 
             @staticmethod
             def _is_semantic_intent(instruction):
@@ -123,9 +131,13 @@ def main():
                     time.sleep(.2)
                 raise RuntimeError('等待用户补充说明超时，任务已停止。')
 
-            def _request_visual_grounding(self, query, exploration_goal_id=None):
+            def _request_visual_grounding(self, query, exploration_goal_id=None, min_frame_timestamp=None):
                 try:
                     payload = {'query': query}
+                    if self.object_goals:
+                        payload['task_id'] = str(Path(self.output_root).name)
+                    if min_frame_timestamp is not None:
+                        payload['min_frame_timestamp'] = min_frame_timestamp
                     if exploration_goal_id:
                         payload['exploration_goal_id'] = exploration_goal_id
                     response = requests.post(
@@ -149,6 +161,16 @@ def main():
                         'matches': [m.get('name') for m in matches],
                         'remembered_candidates': [m.get('name') for m in result.get('remembered_matches', [])],
                         'source': grounding.get('source'),
+                        'frame_id': grounding.get('frame_id'),
+                        'frame_sha256': grounding.get('frame_sha256'),
+                        'frame_image': grounding.get('frame_image'),
+                        'frame_timestamp': grounding.get('frame_timestamp'),
+                        'robot_pose_map': grounding.get('robot_pose_map'),
+                        'detections': grounding.get('detections'),
+                        'rejected_detections': grounding.get('rejected_detections'),
+                        'model': grounding.get('model'),
+                        'request_id': grounding.get('request_id'),
+                        'vlm_ms': grounding.get('vlm_ms'),
                         'exploration_goal_id': exploration_goal_id,
                     })
                     return result, None
@@ -164,7 +186,17 @@ def main():
                         f'{self.control_center_url}/api/scene-graph/fast-retrieve',
                         json={'query': query, 'top_k': 5}, timeout=12)
                     if not response.ok:
-                        raise RuntimeError(f'HTTP {response.status_code}')
+                        reason = f'HTTP {response.status_code}'
+                        try:
+                            error = response.json()
+                            if isinstance(error, dict) and isinstance(error.get('detail'), str):
+                                reason = error['detail']
+                        except ValueError:
+                            pass
+                        self._append_event('clip_fast_retrieval_unavailable', {
+                            'query': query, 'reason': reason,
+                        })
+                        return None
                     result = response.json()
                     views = result.get('view_matches') or []
                     if (views and views[0].get('nearest_region')
@@ -182,7 +214,7 @@ def main():
                             for item in views],
                     })
                     return result
-                except (requests.RequestException, RuntimeError, ValueError) as exc:
+                except (requests.RequestException, ValueError) as exc:
                     self._append_event('clip_fast_retrieval_unavailable', {
                         'query': query, 'reason': f'CLIP 快速检索不可用：{type(exc).__name__}',
                     })
@@ -198,7 +230,7 @@ def main():
 
             @staticmethod
             def _same_semantic_object(candidate, expected):
-                if candidate.get('object_id') == expected.get('object_id'):
+                if candidate.get('object_id') and candidate['object_id'] == expected.get('object_id'):
                     return True
                 observed = str(candidate.get('category', '')).casefold()
                 remembered = str(expected.get('category', '')).casefold()
@@ -210,20 +242,33 @@ def main():
                 except (KeyError, TypeError, ValueError):
                     return False
 
+            @staticmethod
+            def _same_located_object(candidate, expected):
+                if not WebRunner._same_semantic_object(candidate, expected):
+                    return False
+                try:
+                    actual = candidate.get('latest_center_map') or candidate['center_map']
+                    reference = expected.get('latest_center_map') or expected['center_map']
+                    return (len(actual) >= 2 and len(reference) >= 2
+                            and math.dist(actual[:2], reference[:2]) <= OBJECT_POSITION_TOLERANCE_M)
+                except (KeyError, TypeError, ValueError):
+                    return False
+
             def _scan_additional_views(self, query, result, expected=None, max_turns=3):
                 """Rotate in place through the remaining headings and re-ground each fresh frame."""
                 grounding = result.get('grounding') or {}
                 view_ids = ([str(grounding['view_id'])] if grounding.get('view_id') else [])
                 grounding['view_ids_checked'] = view_ids[:]
+                same_object = self._same_located_object if self.object_goals else self._same_semantic_object
                 current_matches = [m for m in result.get('matches', []) if m.get('kind') != 'waypoint']
                 current_target_seen = (expected is None or any(
-                    self._same_semantic_object(match, expected) for match in current_matches))
+                    same_object(match, expected) for match in current_matches))
                 if grounding.get('detections_projected', 0) > 0 and current_target_seen:
                     grounding['views_checked'] = 1
                     return result
                 self._append_event('active_view_search_started', {
                     'query': query, 'initial_yaw': (self._read_camera_state().get('robot_pose') or {}).get('yaw'),
-                    'strategy': 'three 90-degree in-place Nav2 turns',
+                    'strategy': f'up to {max_turns} 90-degree in-place Nav2 turns',
                 })
                 checked = 1
                 for turn_index in range(1, max_turns + 1):
@@ -309,7 +354,7 @@ def main():
                     next_grounding['views_checked'] = checked
                     object_matches = [m for m in result.get('matches', []) if m.get('kind') != 'waypoint']
                     found = (object_matches if expected is None else
-                             [m for m in object_matches if self._same_semantic_object(m, expected)])
+                             [m for m in object_matches if same_object(m, expected)])
                     if found:
                         self._append_event('active_view_search_target_found', {
                             'query': query, 'view': checked,
@@ -391,7 +436,7 @@ def main():
                     return False
 
             def _active_explore(self, query, result):
-                """Select fresh viewpoints by PLY coverage gain and resume the same query."""
+                """Select reachable observation poses and resume the current query."""
                 if not result.get('grounding'):
                     return result
                 excluded = []
@@ -402,7 +447,10 @@ def main():
                 self._append_event('active_exploration_started', {
                     'query': query, 'requested_region': self.requested_exploration_waypoint,
                     'clip_suggested_region': self.clip_suggested_waypoint,
-                    'strategy': 'PLY perceptual-frontier coverage gain over Nav2 reachable free space',
+                    'geometry_mode': os.getenv('SIM_GEOMETRY_MODE', 'prebuilt_geometry'),
+                    'strategy': ('observed lidar frontier'
+                                 if os.getenv('SIM_GEOMETRY_MODE') == 'online_unknown'
+                                 else 'prebuilt geometry and PLY coverage gain'),
                     'max_goals': ACTIVE_EXPLORATION_MAX_GOALS,
                 })
                 for attempt in range(ACTIVE_EXPLORATION_MAX_GOALS):
@@ -521,8 +569,15 @@ def main():
                             'query': query, 'target': goal_id, 'reason': error,
                         })
                         time.sleep(.4)
-                        grounded, error = self._request_visual_grounding(
-                            query, exploration_goal_id=goal_id)
+                        if self.object_goals and '当前相机位姿与探索目标不一致' in error:
+                            self._append_event('exploration_actual_pose_observed', {
+                                'query': query, 'target': goal_id,
+                                'camera_pose': self._read_camera_state().get('robot_pose'),
+                            })
+                            grounded, error = self._request_visual_grounding(query)
+                        else:
+                            grounded, error = self._request_visual_grounding(
+                                query, exploration_goal_id=goal_id)
                     if error:
                         result['grounding_error'] = error
                         return result
@@ -909,7 +964,123 @@ def main():
                 })
                 return result_code
 
+            def _review_fast_candidates(self, query, fast):
+                for item in (fast or {}).get('object_matches', [])[:3]:
+                    if (float(item.get('clip_similarity', -1)) < CLIP_FAST_MATCH_MIN_SCORE
+                            or (item.get('verification') or {}).get('status') == 'not_found_at_last_known_pose'):
+                        continue
+                    review = {}
+                    try:
+                        response = requests.post(
+                            f'{self.control_center_url}/api/scene-graph/review',
+                            json={'query': query, 'object_id': item['object_id']}, timeout=50)
+                        response.raise_for_status()
+                        review = response.json()
+                    except (requests.RequestException, ValueError):
+                        pass
+                    self._append_event('historical_visual_review', {
+                        'object_id': item['object_id'], 'score': item.get('clip_similarity'), **review,
+                    })
+                    if review.get('confirmed') is True:
+                        return {**item, 'source': 'persistent_hmsg_memory',
+                                'retrieval_method': 'clip_fast_match', 'requires_visual_verification': True}
+                return None
+
+            def _observe_approach_target(self, instruction, match, result):
+                """Corroborate the selected instance with distinct RGB-D frames from this task."""
+                observations = []
+                since = 0.0
+                for attempt in range(3):
+                    if attempt:
+                        result, error = self._request_visual_grounding(instruction, min_frame_timestamp=since)
+                        if error:
+                            break
+                    frame = result.get('grounding') or {}
+                    timestamp = frame.get('frame_timestamp', 0)
+                    frame_id, frame_hash = frame.get('frame_id'), frame.get('frame_sha256')
+                    if timestamp <= since or not (frame_id and frame_hash):
+                        continue
+                    since = timestamp
+                    if any(frame_id == item['frame_id'] or frame_hash == item['frame_sha256']
+                           for item in observations):
+                        continue
+                    observed = next((item for item in result.get('matches', [])
+                                     if item.get('source') == 'virtual_rgbd_vlm'
+                                     and item.get('object_id') == match['object_id']
+                                     and self._same_located_object(item, match)), None)
+                    if observed is None:
+                        continue
+                    center = observed.get('latest_center_map') or observed['center_map']
+                    if (observations and math.dist(center[:2], observations[0]['center_map'][:2])
+                            > OBJECT_POSITION_TOLERANCE_M):
+                        continue
+                    observations.append({'frame_id': frame_id, 'frame_sha256': frame_hash,
+                                         'frame_timestamp': timestamp, 'center_map': center})
+                    if len(observations) == 2:
+                        self._append_event('semantic_target_confirmed_before_navigation', {
+                            'name': match['name'], 'object_id': match['object_id'],
+                            'observations': observations,
+                        })
+                        break
+                return observations
+
+            def _run_object_goal(self, instruction):
+                self.semantic_query = instruction
+                self._append_event('instruction_received', {'instruction': instruction})
+                locked_match = None
+                for attempt in range(3):
+                    self._update_monitor(status='planning')
+                    self.semantic_verification = None
+                    fast = self._request_fast_retrieval(instruction) if attempt == 0 else None
+                    result, error = self._request_visual_grounding(instruction)
+                    if error and locked_match is None:
+                        raise RuntimeError(error)
+                    result = result or {'matches': []}
+                    if locked_match is None:
+                        if not result.get('matches'):
+                            candidate = self._review_fast_candidates(instruction, fast)
+                            if candidate:
+                                result['matches'] = [candidate]
+                            else:
+                                result = self._scan_additional_views(instruction, result, max_turns=3)
+                        if not result.get('matches'):
+                            result = self._active_explore(instruction, result)
+                        candidates = result.get('matches') or []
+                        if not candidates:
+                            raise RuntimeError(result.get('grounding_error') or
+                                               '在本次观察和探索预算内未可靠找到目标。')
+                        locked_match = max(candidates, key=lambda item: float(item.get('confidence') or 0))
+                    match = locked_match
+                    self.approach_observations = self._observe_approach_target(instruction, match, result)
+                    target = match['target_id']
+                    self.semantic_result = {**result, 'matches': [match]}
+                    self.semantic_by_target = {target: match}
+                    self.supported_navigation_targets = {target}
+                    self._append_event('scene_graph_query_completed', {
+                        'query': instruction, 'target': target, 'object_id': match['object_id'],
+                        'name': match['name'], 'center_map': match['center_map'], 'source': match.get('source'),
+                    })
+                    dag = self._validate_and_normalize_dag({
+                        'description': '接近视觉目标并用新帧复核',
+                        'nodes': [{'id': f'approach_{attempt+1}', 'robot_id': 11,
+                                   'skill': 'navigation', 'target': target, 'depends_on': []}],
+                    })
+                    self._write_yaml(self.plan_path, {'instruction': instruction, 'dag': dag})
+                    if not self.virtual_validate(dag):
+                        return 2
+                    if self.execute(dag):
+                        return 0
+                    if self.semantic_verification and not self.semantic_verification.get('verified'):
+                        raise RuntimeError(self.semantic_verification['reason'])
+                    if attempt < 2:
+                        self._append_event('agent_replanning_started', {
+                            'attempt': attempt+1, 'reason': '从当前位姿重新规划到同一目标的路线。',
+                        })
+                return 3
+
             def run(self, instruction):
+                if self.object_goals:
+                    return self._run_object_goal(instruction)
                 instruction, self.semantic_result = self._resolve_semantic_instruction(instruction)
                 self.semantic_query = instruction
                 self.semantic_verification = None
@@ -991,6 +1162,7 @@ def main():
             def _call_robot_navigation(self, robot_id, target):
                 if target in self.semantic_by_target:
                     import requests
+                    self.semantic_nav_goal = None
                     self.navigation_started = time.time()
                     self._append_event('semantic_navigation_trigger_requested', {
                         'robot_id': robot_id, 'target': target,
@@ -1012,10 +1184,12 @@ def main():
                         self._append_event('semantic_navigation_trigger_failed', {
                             'target': target, 'reason': str(exc)[:500]})
                         return False
+                    self.approach_staging = resolved.get('staging', False)
+                    self.semantic_nav_goal = resolved
                     self._append_event('semantic_goal_resolved', {
                         'target': target, 'object_center_map': resolved['object_center_map'],
                         'navigation_goal_map': resolved['navigation_goal_map'],
-                        'approach_distance': resolved['approach_distance'],
+                        'approach_distance': resolved['approach_distance'], 'staging': self.approach_staging,
                         'frame_id': resolved['frame_id'],
                     })
                     return self._wait_for_robot_navigation_completion(robot_id, target)
@@ -1034,16 +1208,21 @@ def main():
                     try:
                         state = json.loads(telemetry.read_text())
                         result = state.get('last_result') or {}
-                        if result.get('target') == target and result.get('timestamp', 0) >= self.navigation_started and result.get('status') != 4:
+                        current_result = (result.get('target') == target
+                                          and result.get('timestamp', 0) >= self.navigation_started)
+                        if current_result and result.get('status') != 4:
                             self._append_event('navigation_failed', {'target': target, 'reason': 'Nav2 未完成导航', 'status': result.get('status')})
                             return False
                         response = requests.get(f'{self.control_center_url}/robot_reached/{robot_id}', params={'target': target}, timeout=5)
-                        if response.ok and response.json().get('reached'):
+                        if response.ok and response.json().get('reached') and (current_result or not self.object_goals):
                             semantic = self.semantic_by_target.get(target)
-                            if semantic and not self._verify_semantic_arrival(target, semantic):
+                            if semantic and getattr(self, 'approach_staging', False):
+                                self._append_event('approach_staging_reached', {'target': target})
+                                return False
+                            if semantic and not self._verify_semantic_arrival(target, semantic, state):
                                 self._append_event('navigation_failed', {
                                     'target': target,
-                                    'reason': '已到达估计接近点，但未能在新相机视角中复核同一目标。',
+                                    'reason': self.semantic_verification['reason'],
                                     'verification': self.semantic_verification,
                                 })
                                 return False
@@ -1055,9 +1234,37 @@ def main():
                 self._append_event('navigation_wait_timeout', {'target': target, 'timeout_sec': self._NAV_WAIT_TIMEOUT_SEC})
                 return False
 
-            def _verify_semantic_arrival(self, target, expected):
-                """Require a fresh post-arrival visual observation of the retrieved instance."""
+            def _approach_position_evidence(self, target, state):
+                """Check the reported Nav2 arrival against the dispatched goal and visual observations."""
+                observations = self.approach_observations
+                goal = self.semantic_nav_goal or {}
+                result = state.get('last_result') or {}
+                if (not self.object_goals or len(observations) < 2 or goal.get('staging')
+                        or goal.get('target_id') != target or result.get('target') != target
+                        or result.get('status') != 4 or result.get('timestamp', 0) < self.navigation_started):
+                    return None
+                pose = state.get('world_pose') or {}
+                pose_at = state.get('world_pose_updated_at', 0)
+                if pose_at < result['timestamp'] - .5 or not 0 <= time.time() - pose_at <= 2:
+                    return None
+                xy = [pose.get('x'), pose.get('y')]
+                try:
+                    goal_error = math.dist(xy, goal['navigation_goal_map'][:2])
+                    if not goal_error <= .40 or not all(
+                        math.dist(item['center_map'][:2], goal['object_center_map'][:2]) <= OBJECT_POSITION_TOLERANCE_M
+                        and math.dist(item['center_map'][:2], xy) <= MAX_ARRIVAL_TARGET_DISTANCE_M
+                        for item in observations
+                    ):
+                        return None
+                except (KeyError, TypeError, ValueError):
+                    return None
+                return {'target': target, 'observations': observations, 'robot_pose_map': xy,
+                        'navigation_goal_map': goal['navigation_goal_map'], 'goal_error_m': goal_error}
+
+            def _verify_semantic_arrival(self, target, expected, state):
+                """Prefer a fresh detection, allowing a corroborated arrival in the static scan."""
                 query = self.semantic_query or expected.get('category') or expected.get('name', '')
+                position_evidence = self._approach_position_evidence(target, state)
                 arrival_time = time.time()
                 deadline = time.monotonic() + 4.0
                 while time.monotonic() < deadline:
@@ -1066,6 +1273,8 @@ def main():
                         break
                     time.sleep(.1)
                 else:
+                    if position_evidence:
+                        return self._record_position_arrival(expected, position_evidence)
                     self.semantic_verification = {
                         'verified': False, 'reason': '导航到达后没有收到新相机帧。',
                         'object_id': expected.get('object_id'),
@@ -1073,23 +1282,38 @@ def main():
                     self._append_event('semantic_arrival_verification_failed', self.semantic_verification)
                     return False
 
-                result, error = self._request_visual_grounding(query)
+                if self.object_goals:
+                    result, error = self._request_visual_grounding(query, min_frame_timestamp=arrival_time)
+                else:
+                    result, error = self._request_visual_grounding(query)
                 if error:
+                    if position_evidence:
+                        return self._record_position_arrival(expected, position_evidence)
                     self.semantic_verification = {
                         'verified': False, 'reason': error,
                         'object_id': expected.get('object_id'),
                     }
                     self._append_event('semantic_arrival_verification_failed', self.semantic_verification)
                     return False
-                matches = [m for m in result.get('matches', [])
-                           if self._same_semantic_object(m, expected)]
+                def nearby_matches(result):
+                    ground = result.get('grounding') or {}
+                    pose = ground.get('robot_pose_map') or []
+                    def nearby(item):
+                        coordinate = item.get('latest_center_map', item.get('center_map', []))
+                        return (not self.object_goals or (len(pose) >= 2 and len(coordinate) >= 2
+                                and math.dist(pose[:2], coordinate[:2]) <= MAX_ARRIVAL_TARGET_DISTANCE_M))
+                    same_object = self._same_located_object if self.object_goals else self._same_semantic_object
+                    return [item for item in result.get('matches', []) if same_object(item, expected) and nearby(item)]
+                matches = nearby_matches(result)
+                if not matches and position_evidence:
+                    return self._record_position_arrival(expected, position_evidence)
                 if not matches:
                     result = self._scan_additional_views(query, result, expected=expected)
-                    matches = [m for m in result.get('matches', [])
-                               if self._same_semantic_object(m, expected)]
+                    matches = nearby_matches(result)
                 if not matches:
-                    reason = '已到达估计接近点，但当前及环视相机帧均未复核同一目标。'
-                    memory_updated = self._record_semantic_verification(
+                    reason = ('已到达原目标的接近点，现有视觉证据不足以确认同一目标。'
+                              if self.object_goals else '已到达估计接近点，但当前及环视相机帧均未复核同一目标。')
+                    memory_updated = not self.object_goals and self._record_semantic_verification(
                         expected, False, result, reason)
                     self.semantic_verification = {
                         'verified': False,
@@ -1108,11 +1332,23 @@ def main():
                 self.semantic_verification = {
                     'verified': True, 'object_id': verified.get('object_id'),
                     'name': verified.get('name'), 'center_map': verified.get('center_map'),
+                    'frame_id': (result.get('grounding') or {}).get('frame_id'),
+                    'frame_sha256': (result.get('grounding') or {}).get('frame_sha256'),
+                    'robot_pose_map': (result.get('grounding') or {}).get('robot_pose_map'),
                     'confidence': verified.get('confidence'),
                     'observation_count': verified.get('observation_count'),
                     'memory_updated': memory_updated,
                 }
                 self._append_event('semantic_arrival_verified', self.semantic_verification)
+                return True
+
+            def _record_position_arrival(self, expected, evidence):
+                self.semantic_verification = {
+                    'verified': True, 'object_id': expected['object_id'], 'name': expected['name'],
+                    'reason': '出发前多帧定位一致，Nav2 已到达该目标的接近点。',
+                    **evidence,
+                }
+                self._append_event('semantic_arrival_position_confirmed', self.semantic_verification)
                 return True
 
         runner = WebRunner(mode='single_robot', output_root=args.output)

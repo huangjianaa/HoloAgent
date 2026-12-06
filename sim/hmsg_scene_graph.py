@@ -110,7 +110,7 @@ class HMSGSceneGraph:
         self._blocked = None
         self._load_persistent_objects()
         official_path = official_graph_path or os.getenv('FSR_HMSG_PATH')
-        if official_path:
+        if official_path and not (scene.get('gaussians') and not self.waypoints):
             self.load_official_hmsg(official_path)
 
     def _load_persistent_objects(self) -> None:
@@ -124,6 +124,7 @@ class HMSGSceneGraph:
         if (not isinstance(payload, dict)
                 or payload.get('schema_version') != 1
                 or payload.get('scene_id') != self.scene.get('id')
+                or payload.get('scene_version') != self.scene.get('gaussians', {}).get('source_sha256')
                 or payload.get('coordinate_transform') != self.scene['coordinate_transform']):
             return
         embeddings_compatible = payload.get('embedding_model_id') == self.embedding_model_id
@@ -250,6 +251,7 @@ class HMSGSceneGraph:
                    if obj.get('source') == 'virtual_rgbd_vlm']
         payload = {
             'schema_version': 1,
+            'scene_version': self.scene.get('gaussians', {}).get('source_sha256'),
             'scene_id': self.scene.get('id'),
             'coordinate_transform': self.scene['coordinate_transform'],
             'embedding_model_id': self.embedding_model_id,
@@ -878,7 +880,7 @@ class HMSGSceneGraph:
                                              ymin + (iy + .5) * resolution - y) <= radius)
         return blocked, (xmin, ymin, xmax, ymax)
 
-    def resolve_nav_goal(self, object_id: str, robot_xy: list[float]) -> dict[str, Any]:
+    def resolve_nav_goal(self, object_id: str, robot_xy: list[float], *, observed_map=None) -> dict[str, Any]:
         """Transform the retrieved 3D object centre to its nearest reachable floor pose."""
         obj = self.objects.get(object_id)
         if obj is None:
@@ -887,12 +889,19 @@ class HMSGSceneGraph:
             raise ValueError('机器人当前定位无效，不能计算可达目标。')
         center_map = _transform(obj['position'], self.matrix)
         resolution, margin = .1, .28
-        blocked, bounds = self._blocked_cells(resolution, margin)
-        xmin, ymin, xmax, ymax = bounds
-        width, height = round((xmax - xmin) / resolution), round((ymax - ymin) / resolution)
+        if observed_map is not None:
+            from active_explorer import PLYPerceptualExplorer
+            _, safe, resolution, xmin, ymin = PLYPerceptualExplorer._navigation_grid(observed_map)
+            height, width = safe.shape
+            blocked = {(int(col), int(row)) for row, col in zip(*np.where(~safe))}
+        else:
+            blocked, bounds = self._blocked_cells(resolution, margin)
+            xmin, ymin, xmax, ymax = bounds
+            width, height = round((xmax - xmin) / resolution), round((ymax - ymin) / resolution)
 
         def cell(point):
-            return round((point[0] - xmin) / resolution), round((point[1] - ymin) / resolution)
+            return (math.floor((point[0] - xmin) / resolution),
+                    math.floor((point[1] - ymin) / resolution))
 
         def xy(index):
             return xmin + (index[0] + .5) * resolution, ymin + (index[1] + .5) * resolution
@@ -933,15 +942,27 @@ class HMSGSceneGraph:
                 queue.append(nxt)
 
         cx, cy = center_map[:2]
+        newest = (obj.get('evidence') or {}).get('observations', [])
+        original = (newest[-1].get('robot_pose_map') if newest else None) or robot_xy
+        reference_angle = math.atan2(original[1]-cy, original[0]-cx)
+        object_goals = bool(self.scene.get('gaussians')) and not self.waypoints
+        low, preferred, high = (.95, 1.8, 2.2) if object_goals else (.35, .35, 1.25)
         candidates = []
+        staging = []
+        current_distance = math.hypot(cx-robot_xy[0], cy-robot_xy[1])
         for ix, iy in reachable:
             gx, gy = xy((ix, iy))
             distance = math.hypot(gx - cx, gy - cy)
-            if .35 <= distance <= 1.25:
-                candidates.append((distance, math.hypot(gx - robot_xy[0], gy - robot_xy[1]), gx, gy))
-        if not candidates:
+            travel = math.hypot(gx - robot_xy[0], gy - robot_xy[1])
+            direction = math.atan2(gy-cy, gx-cx)
+            viewpoint_penalty = .45*(1-math.cos(direction-reference_angle)) if object_goals else 0
+            if low <= distance <= high:
+                candidates.append((abs(distance-preferred)+.08*travel+viewpoint_penalty, distance, gx, gy))
+            elif observed_map is not None and distance > high and distance < current_distance-.5:
+                staging.append((distance+.08*travel, distance, gx, gy))
+        if not (candidates or staging):
             raise ValueError(f"{obj['name']} 附近没有从当前位置可达的 Nav2 目标点。")
-        distance, _, gx, gy = min(candidates)
+        _, distance, gx, gy = min(candidates or staging)
         yaw = math.atan2(cy - gy, cx - gx)
         return {
             'object_id': object_id,
@@ -950,7 +971,7 @@ class HMSGSceneGraph:
             'object_center_scene': list(map(float, obj['position'])),
             'object_center_map': center_map,
             'navigation_goal_map': [gx, gy, yaw],
-            'approach_distance': distance,
+            'approach_distance': distance, 'staging': not bool(candidates),
             'frame_id': 'map',
             'transform': self.scene['coordinate_transform'],
         }

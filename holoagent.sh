@@ -118,11 +118,15 @@ state = request(base + '/api/sim/state') or {}
 health = request(f'http://127.0.0.1:{bridge_port}/health') or {}
 ready = state.get('connected') is True and state.get('nav_ready') is True
 if mode == 'ready':
-    sys.exit(0 if ready and health.get('status') == 'ok' else 1)
+    sys.exit(0 if ready and state.get('camera', {}).get('connected') is True
+             and health.get('status') == 'ok' else 1)
 
 config = request(base + '/api/agent/config')
 tasks = request(base + '/api/agent/tasks')
 print('网页：' + base + '/')
+camera = state.get('camera') or {}
+if camera.get('renderer'):
+    print('相机渲染：' + camera['renderer'] + ('（在线）' if camera.get('connected') else '（断开）'))
 print('导航：' + ('已就绪' if ready else '初始化中' if state.get('connected') else '未连接'))
 print('桥接：' + ('正常' if health.get('status') == 'ok' else '未连接'))
 if not isinstance(config, dict):
@@ -244,8 +248,14 @@ show_status() {
 }
 
 save_logs() {
+  local temporary
   mkdir -p "$RUNTIME"
-  docker logs --timestamps "$CONTAINER" > "$SAVED_LOG" 2>&1 || true
+  temporary="$(mktemp "$RUNTIME/.container-log.XXXXXX")" || return
+  if docker logs --timestamps "$CONTAINER" > "$temporary" 2>&1; then
+    mv -f -- "$temporary" "$SAVED_LOG"
+  else
+    unlink "$temporary"
+  fi
 }
 
 wait_ready() {
@@ -301,6 +311,10 @@ start_project() {
   wait_ready
 }
 
+stop_renderer() {
+  bash "${PROJECT_DIR}/sim/gsplat_container.sh" stop
+}
+
 stop_project() {
   local result
   if load_container; then
@@ -311,11 +325,13 @@ stop_project() {
     else
       docker stop --timeout 15 "$CONTAINER" >/dev/null || return
     fi
+    stop_renderer || return
     stop_clip_service
     printf '项目已停止。停止前的日志：%s\n' "$SAVED_LOG"
   else
     result=$?
     if (( result == 2 )); then return 2; fi
+    stop_renderer || return
     stop_clip_service
     printf '项目已经停止。\n'
   fi
@@ -350,7 +366,9 @@ run_action() {
     start|stop|restart)
       command -v flock >/dev/null || { printf '缺少 flock 命令（Linux util-linux）。\n' >&2; return 1; }
       mkdir -p "$RUNTIME"
-      exec 9> "${RUNTIME}/.control.lock"
+      local lock="${RUNTIME}/.control.lock"
+      if [[ ! -e "$lock" ]]; then : >> "$lock" || return; fi
+      exec 9< "$lock" || return
       flock -n 9 || { printf '另一个启动或停止操作正在进行，请稍后再试。\n' >&2; exec 9>&-; return 1; }
       case "$action" in
         start) start_project || result=$? ;;

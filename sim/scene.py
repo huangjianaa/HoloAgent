@@ -1,6 +1,7 @@
 """Build the Gazebo world, Nav2 map and web preview from a 3DGS PLY scan."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -9,6 +10,8 @@ import sys
 import xml.etree.ElementTree as ET
 
 import numpy as np
+
+from gaussian_render import SH_C0, STRIDE, pack_gaussians
 
 HERE = Path(__file__).resolve().parent
 PLY_PATH = Path(os.environ.get('SIM_SCENE_PLY', str(HERE / 'flyfield-scanner.ply')))
@@ -20,7 +23,7 @@ MAX_OBSTACLE_Z = FLOOR_Z + 2.10
 OBSTACLE_CELL_MIN_POINTS = 3
 ROBOT_CLEARANCE = 0.32
 MAX_PREVIEW_POINTS = 500_000
-SH_C0 = 0.28209479177387814
+MAX_BROWSER_GAUSSIANS = 500_000
 
 _PLY_PROPERTIES = (
     'x', 'y', 'z', 'rot_0', 'rot_1', 'rot_2', 'rot_3',
@@ -71,14 +74,16 @@ def _read_3dgs_ply(path: Path):
     header_lines = []
     with path.open('rb') as stream:
         while True:
-            line = stream.readline()
-            if not line:
+            line = stream.readline(65536)
+            if not line or stream.tell() > 1_048_576 or not line.endswith(b'\n'):
                 raise ValueError(f'{path} 的 PLY 文件头不完整。')
             header_lines.append(line.decode('ascii', errors='strict').strip())
             if header_lines[-1] == 'end_header':
                 offset = stream.tell()
                 break
 
+    if not header_lines or header_lines[0] != 'ply':
+        raise ValueError('文件没有 PLY 签名。')
     if 'format binary_little_endian 1.0' not in header_lines:
         raise ValueError('仿真场景要求 binary_little_endian 3DGS PLY。')
     vertex_count = None
@@ -122,20 +127,21 @@ def _largest_free_component(free: np.ndarray) -> np.ndarray:
     return labels == int(np.argmax(sizes))
 
 
-def _select_waypoints(blocked: np.ndarray, xmin: float, ymin: float) -> tuple[list[float], dict]:
+def _select_waypoints(blocked: np.ndarray, xmin: float, ymin: float, legacy_waypoints=True) -> tuple[list[float], dict]:
     from scipy import ndimage
     distance = ndimage.distance_transform_edt(~blocked)
     safe = (~blocked) & (distance >= ROBOT_CLEARANCE / MAP_RESOLUTION)
     component = _largest_free_component(safe)
     candidates = np.argwhere(component)
-    if len(candidates) < 4:
-        raise ValueError('PLY 场景中可供机器人安全通行的区域不足，无法生成四个点位。')
+    point_count = 4 if legacy_waypoints else 1
+    if len(candidates) < point_count:
+        raise ValueError('PLY 场景中可供机器人安全通行的区域不足，无法生成合法起点。')
 
     # Place one point at the safest cell, then spread the other points over the
     # same reachable component. Cell coordinates are (row=y, column=x).
     score = distance.copy()
     chosen = []
-    for _ in range(4):
+    for _ in range(point_count):
         flat_index = int(np.argmax(np.where(component, score, -1.0)))
         row, column = np.unravel_index(flat_index, score.shape)
         chosen.append((int(row), int(column)))
@@ -149,7 +155,7 @@ def _select_waypoints(blocked: np.ndarray, xmin: float, ymin: float) -> tuple[li
                 round(ymin + (row + .5) * MAP_RESOLUTION, 3), FLOOR_Z]
 
     waypoints = {}
-    for index, cell in enumerate(chosen, start=1):
+    for index, cell in enumerate(chosen if legacy_waypoints else [], start=1):
         key = f'one_point_{index}'
         waypoints[key] = {
             'name': f'区域 {index}', 'position': pose(cell),
@@ -232,7 +238,7 @@ def _write_sdf(path: Path, scene: dict):
     ET.ElementTree(sdf).write(path, encoding='utf-8', xml_declaration=True)
 
 
-def generate(directory: str | Path, ply_path: str | Path | None = None):
+def generate(directory: str | Path, ply_path: str | Path | None = None, *, legacy_waypoints=True):
     directory = Path(directory)
     source = Path(ply_path or PLY_PATH)
     directory.mkdir(parents=True, exist_ok=True)
@@ -261,8 +267,24 @@ def generate(directory: str | Path, ply_path: str | Path | None = None):
     counts = np.zeros((height, width), dtype=np.uint16)
     np.add.at(counts, (y_cells[in_bounds], x_cells[in_bounds]), 1)
     blocked = counts >= OBSTACLE_CELL_MIN_POINTS
-    spawn, waypoints = _select_waypoints(blocked, xmin, ymin)
+    spawn, waypoints = _select_waypoints(blocked, xmin, ymin, legacy_waypoints)
     spawn[2] = FLOOR_Z + .01
+    initial_yaw = float(os.environ.get('SIM_START_YAW', '0'))
+    if not math.isfinite(initial_yaw):
+        raise ValueError('SIM_START_YAW 必须是有限弧度。')
+    start_xy = os.environ.get('SIM_START_XY')
+    if start_xy:
+        from scipy import ndimage
+        xy = [float(value) for value in start_xy.split(',')]
+        if len(xy) != 2 or not all(math.isfinite(value) for value in xy):
+            raise ValueError('SIM_START_XY 需要两个有限的逗号分隔坐标。')
+        col, row = (int(math.floor((value-origin)/MAP_RESOLUTION))
+                    for value, origin in zip(xy, (xmin, ymin)))
+        distance = ndimage.distance_transform_edt(~blocked)
+        if not (0 <= row < height and 0 <= col < width
+                and distance[row, col]*MAP_RESOLUTION >= ROBOT_CLEARANCE+MAP_RESOLUTION):
+            raise ValueError('仿真起点不可通行或缺少机器人净空。')
+        spawn[:2] = xy
 
     obstacle_height = 2.0
     collision_objects = []
@@ -282,7 +304,7 @@ def generate(directory: str | Path, ply_path: str | Path | None = None):
         'subtitle': '3D Gaussian Splatting 扫描场景',
         'bounds': [xmin, ymin, xmax, ymax], 'resolution': MAP_RESOLUTION,
         'view_center': [round((xmin+xmax)/2, 3), round((ymin+ymax)/2, 3), 1.3],
-        'spawn': spawn, 'floor_z': FLOOR_Z, 'objects': collision_objects, 'rooms': [],
+        'spawn': spawn, 'spawn_yaw': initial_yaw, 'floor_z': FLOOR_Z, 'objects': collision_objects, 'rooms': [],
         'semantic_objects': [], 'waypoints': waypoints,
         'coordinate_transform': {
             'from': source.name, 'to': 'map',
@@ -325,6 +347,23 @@ def generate(directory: str | Path, ply_path: str | Path | None = None):
     preview_data[:, 7] = 1 / (1 + np.exp(-np.clip(preview['opacity'], -20, 20)))
     preview_data.tofile(directory / 'flyfield-preview.bin')
     scene['point_cloud']['preview_count'] = int(len(indices))
+    with source.open('rb') as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+    all_splats = directory / 'flyfield-gaussians.bin'
+    splat_count = pack_gaussians(records, np.flatnonzero(np.isfinite(opacity)), all_splats)
+    browser_count = min(splat_count, MAX_BROWSER_GAUSSIANS)
+    browser_splats = directory / 'flyfield-browser-gaussians.bin'
+    packed = np.memmap(all_splats, dtype='<f4', mode='r', shape=(splat_count, STRIDE))
+    sample = np.linspace(0, splat_count-1, browser_count, dtype=np.int64)
+    packed[sample].tofile(browser_splats)
+    scene['gaussians'] = {
+        'url': '/api/sim/gaussians', 'count': browser_count, 'source_count': splat_count,
+        'ply_url': f'/api/sim/scene.ply?v={digest.hexdigest()}',
+        'stride_f32': STRIDE, 'source_sha256': digest.hexdigest(),
+        'transform_version': 'ply-map-identity-v1', 'encoding': 'mean-srgb-alpha-covariance-v1',
+    }
     (directory / 'scene.json').write_text(
         json.dumps(scene, ensure_ascii=False, indent=2), encoding='utf-8')
     return scene
@@ -333,7 +372,7 @@ def generate(directory: str | Path, ply_path: str | Path | None = None):
 if __name__ == '__main__':
     output = Path(sys.argv[1]) if len(sys.argv) > 1 else RUNTIME_SCENE_DIR
     source = Path(sys.argv[2]) if len(sys.argv) > 2 else PLY_PATH
-    result = generate(output, source)
+    result = generate(output, source, legacy_waypoints='--object-goals' not in sys.argv[3:])
     print(json.dumps({
         'scene': result['name'], 'source_vertices': result['point_cloud']['vertex_count'],
         'preview_points': result['point_cloud']['preview_count'],
